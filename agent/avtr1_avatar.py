@@ -46,12 +46,12 @@ DEFAULT_PRESET = os.environ.get("AVTR1_AVATAR", "emma")
 DEFAULT_BG = os.environ.get("AVTR1_BG", "minimal_office")
 LEAD_S = float(os.environ.get("AVTR1_LEAD_S", "0.45"))       # how far rendering may run ahead of playback
 OUT_W = int(os.environ.get("AVTR1_OUT_W", "960"))             # frames sent to the browser (16:9)
-JPEG_QUALITY = int(os.environ.get("AVTR1_JPEG_QUALITY", "82"))
+JPEG_QUALITY = int(os.environ.get("AVTR1_JPEG_QUALITY", "92"))
 MAX_K = int(os.environ.get("AVTR1_MAX_FRAMES", "5"))          # rendered frames per chunk, upper bound
 PROFILE = os.environ.get("AVTR1_PROFILE") == "1"                # log per-stage render timings
-# the face decoder's own resolution (AVTR-1: 512). 384 decodes from a 48x48 feature map: ~45% less decoder time,
-# a barely softer face (the face is ~400 px in the 960-wide stream anyway). 512 = the stock decoder.
-FACE_RES = int(os.environ.get("AVTR1_FACE_RES", "384"))
+# the face decoder's own resolution: 512 = the stock decoder (matches the fp32 reference). 384 (48x48 features)
+# saves ~45% decoder time but visibly ghosts the irises and smears lashes: do not use it by default.
+FACE_RES = int(os.environ.get("AVTR1_FACE_RES", "512"))
 BUDGET = float(os.environ.get("AVTR1_BUDGET", "0.92"))        # fraction of the 200 ms chunk the GPU may use
 # framing of the built-in characters (measured with AVTR-1's face detector over all 18): face centred, slightly
 # above the middle, face box ~half the frame height. Uploaded photos are placed the same way.
