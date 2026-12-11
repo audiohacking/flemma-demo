@@ -19,6 +19,10 @@ can be interrupted mid-sentence, and can search the web.
 | Face | AVTR-1 (talking + listening motion) with LivePortrait rendering, ported to ROCm | GPU |
 | Web search | local SearXNG (no keys, no accounts) | — |
 
+## Requirements
+
+* AMD Strix Halo** _(Ryzen AI Max+ 395, Radeon 8060S, gfx1151)_
+
 ## Run
 
 ```bash
@@ -28,16 +32,6 @@ can be interrupted mid-sentence, and can search the web.
 
 Defaults: character **Emma** (`agent/characters/emma.png`) and her recorded voice (`agent/voices/my_emma.*`, cloned by
 Qwen3-TTS). Add your own characters and voices from the page.
-
-## Models
-
-Weights that exist nowhere else (Qwen3-TTS GGUFs converted with the speech-tokenizer encoder needed for cloning) are on
-[huggingface.co/audiohacking/flemma](https://huggingface.co/audiohacking/flemma). Everything else is fetched from its
-original public source by `setup_flemma.sh`: Qwen3-VL GGUF (Qwen), Whisper (ggerganov), Kokoro (hexgrad), AVTR-1
-([audiohacking/avtr-1-bucket](https://huggingface.co/buckets/audiohacking/avtr-1-bucket)) and LivePortrait ONNX
-(digital-avatar/ditto-talkinghead).
-
-## Strix Halo work
 
 The point of FLEMMA is squeezing a full conversational avatar into one 120 W APU. Highlights:
 
