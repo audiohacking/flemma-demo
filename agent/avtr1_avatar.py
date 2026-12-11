@@ -34,6 +34,7 @@ os.environ.setdefault("AVTR1_SKIP_DOWNLOAD", "1")
 # motion within 0.002 of fp32. AVTR1_MOTION_AMP= (empty) restores fp32.
 os.environ.setdefault("AVTR1_MOTION_AMP", "fp16")
 os.environ.setdefault("AVTR1_MOTION_DTYPE", os.environ["AVTR1_MOTION_AMP"] or "fp32")
+os.environ.setdefault("AVTR1_FAST_FLOW", "1")  # fused/exact flow decoder (third_party/avtr-1 runtime/fast_flow.py)
 
 SR = 16000
 DATA_DIR = os.environ.get("FLEMMA_DATA", os.path.join(ROOT, "data"))
