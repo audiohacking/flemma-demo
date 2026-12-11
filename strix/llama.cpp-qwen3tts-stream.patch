@@ -1,3 +1,20 @@
+diff --git a/conversion/qwen3tts.py b/conversion/qwen3tts.py
+index 1ea1469..e969091 100644
+--- a/conversion/qwen3tts.py
++++ b/conversion/qwen3tts.py
+@@ -287,9 +287,10 @@ class Qwen3TTSSpeakerEncoderModel(MmprojModel):
+         if new_name.endswith(".conv.weight") and (".up.blk." in new_name or ".dac.blk." in new_name):
+             return gguf.GGMLQuantizationType.F32
+         # the code predictor FFN intermediate peaks around 1.5e5, above the F16 range, and mul_mat
+-        # casts its input to the weight type
++        # casts its input to the weight type: BF16 has F32's range, and the checkpoint is BF16 (lossless,
++        # half the bytes of F32: code predictor 18.5 -> 15.7 ms per frame on gfx1151)
+         if new_name.startswith("a.gen.code.blk.") and new_name.endswith(".ffn_down.weight"):
+-            return gguf.GGMLQuantizationType.F32
++            return gguf.GGMLQuantizationType.BF16
+         return super().tensor_force_quant(name, new_name, bid, n_dims)
+ 
+     @classmethod
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
 index eeb6d07..5843b1b 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
