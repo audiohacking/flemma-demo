@@ -6,10 +6,9 @@
 
 **A real-time, face-to-face AI video call that runs entirely on one AMD Strix Halo** (Ryzen AI Max+ 395, Radeon 8060S,
 gfx1151). No cloud, no API keys: hearing, thinking, seeing, speaking and the talking face are all generated live on the
-laptop's integrated GPU, served to any browser on the LAN. It's slower than Emma (hence _flemma_)
+laptop's integrated GPU, served to any browser on the LAN.
 
-Meet **Emma**: she listens while you talk (nods, reacts), answers in her own cloned voice, sees you through the camera,
-can be interrupted mid-sentence, and can search the web.
+Meet **FlEmma**: she's an Emma close that talks, listens, sees and answers locally with her brain. 
 
 | | Model | Runs on |
 |---|---|---|
