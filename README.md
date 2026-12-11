@@ -1,5 +1,7 @@
 # FLEMMA
 
+> Nel parlato perugino "flemma" indica chi se la prende comoda senza farsi mettere fretta da nessuno, cascasse il mondo.
+
 <img width="519" height="348" alt="image" src="https://github.com/user-attachments/assets/c95aafa8-b8e3-4fbb-9a52-678aa54e58b9" />
 
 **A real-time, face-to-face AI video call that runs entirely on one AMD Strix Halo** (Ryzen AI Max+ 395, Radeon 8060S,
