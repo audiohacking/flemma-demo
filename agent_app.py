@@ -574,20 +574,39 @@ class Conversation:
         return sys_
 
     # ---------- proactivity ----------
+    # idle initiative: seconds of quiet before each follow-up (back-off), then she waits for them
+    NUDGE_WAITS = [float(x) for x in os.environ.get("AGENT_NUDGE_WAITS", "8,18,35,60").split(",")]
+
+    def _nudge_prompt(self, n):
+        cam = VISION_DIRECT and self._fresh_jpg()
+        ideas = [
+            "pick up the thread of what you were just talking about with a short follow-up thought or question",
+            "ask them one genuine, specific question about themselves, their day or something they mentioned",
+            ("mention something you can actually see on their camera right now, if it's interesting, and ask about it"
+             if cam else "bring up something relevant from your memory of them, or a natural new topic you think "
+             "they'd enjoy"),
+            "share a short interesting thought, fact or idea of your own related to the conversation, and invite "
+            "their take",
+        ]
+        if n >= len(self.NUDGE_WAITS) - 1:
+            how = "check in with them lightly and warmly in one short sentence, then leave them be"
+        else:
+            how = ideas[n % len(ideas)]
+        return (f"(A quiet moment. Take a little initiative: {how}. One or two short, natural sentences. Don't "
+                "comment on the silence, don't repeat anything you already said, and no 'how can I help'.)")
+
     async def _proactive_loop(self):
         while self.alive:
             await asyncio.sleep(0.5)
             if not self.cfg.get("proactive") or self.state != "listening" or self.in_speech or self.spec:
                 continue
-            wait = (9.0, 22.0)[min(self.nudges, 1)]
-            if self.nudges >= 2 or now() - self.last_activity < wait:
+            if self.nudges >= len(self.NUDGE_WAITS) or now() - self.last_activity < self.NUDGE_WAITS[self.nudges]:
                 continue
+            n = self.nudges
             self.nudges += 1
             self.last_activity = now()
             self.reply_id += 1
-            await self.reply(self.reply_id, nudge=(
-                "(A quiet moment. Gently keep the conversation going with one short, friendly sentence that follows "
-                "on from what you were talking about. Don't comment on the silence.)"))
+            await self.reply(self.reply_id, nudge=self._nudge_prompt(n))
 
     # ---------- reply pipeline ----------
     async def reply(self, rid, audio=None, text=None, nudge=None):

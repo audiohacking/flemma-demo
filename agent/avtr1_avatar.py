@@ -60,6 +60,7 @@ FACE_CX, FACE_CY, FACE_H = 0.50, 0.44, 0.50
 CUSTOM = "photo"                               # character id of the user's uploaded portrait
 ORIGINAL_BG = "original"
 EXTRA_DIR = os.path.join(ROOT, "agent", "characters")   # our own built-in characters (plain photos, cut out at startup)                       # background id: keep the photo's own background
+CFG_LISTEN = float(os.environ.get("AVTR1_CFG_LISTEN", "3.0"))    # active-listening strength (AVTR-1 default 2.0)
 ODE_STEPS = int(os.environ.get("AVTR1_ODE_STEPS", "3"))       # flow-matching steps (model default 5 = 4 network calls)
 
 
@@ -220,7 +221,8 @@ class Avtr1Avatar:
             engine_files={n: mgr.get_artifact_path(n) for n in
                           ("insightface_det", "landmark106", "landmark203", "appearance_extractor", "motion_extractor")},
             mask_template_path=mgr.get_artifact_path("pasteback_mask"), out_h=720, out_w=1280, max_dim=1280)
-        self.opts = RenderOptions(pixel_format="yuv_i420", bg_id=DEFAULT_BG)
+        # how strongly the user's voice drives her listening face (nods, smiles, brows): model default 2.0
+        self.opts = RenderOptions(pixel_format="yuv_i420", bg_id=DEFAULT_BG, cfg_other_audio=CFG_LISTEN)
         self.dec_small = self._small_decoder(mgr) if FACE_RES != 512 else None
         mg = self.pipe._motion_generator
         mg.n_ode_steps = ODE_STEPS
