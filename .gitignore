@@ -1,0 +1,12 @@
+.DS_Store
+.vscode/
+__pycache__/
+logs/
+data/
+models/
+.cache/
+.venv/
+third_party/
+gradio_results/
+gradio_results_multigpu/
+sample_results/

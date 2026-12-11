@@ -1,0 +1,895 @@
+diff --git a/src/avtr1_renderer/pipeline.py b/src/avtr1_renderer/pipeline.py
+index 76fba23..fe2c704 100644
+--- a/src/avtr1_renderer/pipeline.py
++++ b/src/avtr1_renderer/pipeline.py
+@@ -30,6 +30,7 @@ requires TRT (run ``scripts/build_avtr1_engines.py`` before first use).
+ 
+ from __future__ import annotations
+ 
++import os
+ from pathlib import Path
+ 
+ import torch
+@@ -128,7 +129,8 @@ class Pipeline[StateT]:
+ 
+         # --- Download missing artifacts from HuggingFace ---------------------
+         mgr = get_artifact_manager()
+-        mgr.ensure_all_artifacts(workers=download_workers)
++        if os.environ.get("AVTR1_SKIP_DOWNLOAD", "0") != "1":
++            mgr.ensure_all_artifacts(workers=download_workers)
+ 
+         # --- Backgrounds -----------------------------------------------------
+         if background_paths is None:
+@@ -145,21 +147,18 @@ class Pipeline[StateT]:
+         # --- AVTR1 TRT engines (required) ------------------------------------
+         encode_path = get_trt_engine_path("avtr1_encode")
+         decode_path = get_trt_engine_path("avtr1_decode")
+-        if not encode_path.is_file() or not decode_path.is_file():
+-            raise RuntimeError(
+-                f"AVTR1 TRT engines not found.\n"
+-                f"Run: python scripts/build_avtr1_engines.py\n"
+-                f"Expected files:\n"
+-                f"  {encode_path}\n"
+-                f"  {decode_path}"
+-            )
+-        encode = load_engine(encode_path, Avtr1EncodeInput, Avtr1EncodeOutput)
+-        decode = load_engine(decode_path, Avtr1DecodeInput, Avtr1DecodeOutput)
++        normalizer_path = get_storage_root() / "avtr1_normalizer.safetensors"
++        if encode_path.is_file() and decode_path.is_file():
++            encode = load_engine(encode_path, Avtr1EncodeInput, Avtr1EncodeOutput)
++            decode = load_engine(decode_path, Avtr1DecodeInput, Avtr1DecodeOutput)
++        else:
++            # Strix Halo / ROCm: no TensorRT -- run the scripted checkpoint directly on the GPU.
++            from avtr1_renderer.runtime.torch_avtr1 import load_scripted_avtr1
+ 
+-        # AVTR1 normaliser stats — downloaded from HF (CC-independent)
+-        normalizer = Normalizer.from_safetensors(
+-            get_storage_root() / "avtr1_normalizer.safetensors"
+-        )
++            encode, decode = load_scripted_avtr1(
++                mgr.get_artifact_path("avtr1_scripted"), normalizer_path
++            )
++        normalizer = Normalizer.from_safetensors(normalizer_path)
+ 
+         # --- Hubert: TRT if built, else ONNX --------------------------------
+         hubert = load_engine(
+@@ -184,8 +183,9 @@ class Pipeline[StateT]:
+                 plugin_files=[str(plugin_path)] if plugin_path.is_file() else [],
+             )
+         else:
++            # Without TRT, use the graph with the standard ONNX GridSample (no custom plugin op).
+             warp = load_engine(
+-                find_engine_or_onnx("warp_network", "warp_network_onnx"),
++                find_engine_or_onnx("warp_network", "warp_network_ori_onnx"),
+                 WarpInput,
+                 WarpOutput,
+             )
+diff --git a/src/avtr1_renderer/runtime/__init__.py b/src/avtr1_renderer/runtime/__init__.py
+index 9998c89..ed56728 100644
+--- a/src/avtr1_renderer/runtime/__init__.py
++++ b/src/avtr1_renderer/runtime/__init__.py
+@@ -3,12 +3,10 @@
+ 
+ from avtr1_renderer.runtime.inference_engine import InferenceEngine
+ from avtr1_renderer.runtime.loader import load_engine
+-from avtr1_renderer.runtime.onnxrt import OnnxRTEngine
+-from avtr1_renderer.runtime.trt import TRTEngine
++from avtr1_renderer.runtime.torch_engine import TorchEngine
+ 
+ __all__ = [
+     "InferenceEngine",
+-    "OnnxRTEngine",
+-    "TRTEngine",
++    "TorchEngine",
+     "load_engine",
+ ]
+diff --git a/src/avtr1_renderer/runtime/loader.py b/src/avtr1_renderer/runtime/loader.py
+index b2e5ff1..75c12ca 100644
+--- a/src/avtr1_renderer/runtime/loader.py
++++ b/src/avtr1_renderer/runtime/loader.py
+@@ -3,29 +3,21 @@
+ 
+ """Path-based engine loader that picks the implementation by file extension.
+ 
+-Components don't care which ``InferenceEngine`` they run on, so the
+-constructor pattern is::
+-
+-    self._engine = load_engine(path, InputCls, OutputCls)
+-
+-and the file's suffix decides whether ``TRTEngine`` or ``OnnxRTEngine``
+-takes over. This lets the same component class work with a serialized
+-TRT engine in production and a portable ``.onnx`` in dev / setup-time
+-paths -- without dragging both wrappers into every constructor.
+-
+ Recognised suffixes:
+-    ``.engine``, ``.trt``, ``.plan``  → ``TRTEngine``
+-    ``.onnx``                          → ``OnnxRTEngine``
++    ``.engine``, ``.trt``, ``.plan``  → ``TRTEngine`` (NVIDIA)
++    ``.onnx``                          → ``TorchEngine`` (onnx2torch on any torch GPU, incl. ROCm) by default,
++                                         ``OnnxRTEngine`` when ``AVTR1_ONNX_BACKEND=ort``
++
++Strix Halo port: TensorRT / onnxruntime are imported lazily so the package imports without them.
+ """
+ 
+ from __future__ import annotations
+ 
++import os
+ from collections.abc import Iterable
+ from pathlib import Path
+ 
+ from avtr1_renderer.runtime.inference_engine import InferenceEngine
+-from avtr1_renderer.runtime.onnxrt import OnnxRTEngine
+-from avtr1_renderer.runtime.trt import TRTEngine
+ 
+ _TRT_SUFFIXES = frozenset({".engine", ".trt", ".plan"})
+ _ONNX_SUFFIXES = frozenset({".onnx"})
+@@ -38,18 +30,27 @@ def load_engine[InputT, OutputT](
+     *,
+     plugin_files: Iterable[str] = (),
+ ) -> InferenceEngine[InputT, OutputT]:
+-    """Pick a concrete ``InferenceEngine`` based on ``path``'s suffix.
+-
+-    ``plugin_files`` are dlopen'd before TRT deserialisation so engines
+-    that reference custom plugins resolve their symbols. Ignored for
+-    ONNX paths (they don't need TRT plugins).
+-    """
+     p = Path(path)
+     suffix = p.suffix.lower()
+     if suffix in _TRT_SUFFIXES:
++        from avtr1_renderer.runtime.trt import TRTEngine
++
+         return TRTEngine.from_file(str(p), input_cls, output_cls, plugin_files=plugin_files)
+     if suffix in _ONNX_SUFFIXES:
+-        return OnnxRTEngine.from_file(str(p), input_cls, output_cls)
++        if os.environ.get("AVTR1_ONNX_BACKEND", "torch") == "ort":
++            from avtr1_renderer.runtime.onnxrt import OnnxRTEngine
++
++            return OnnxRTEngine.from_file(str(p), input_cls, output_cls)
++        from avtr1_renderer.runtime.torch_engine import TorchEngine
++
++        # Transformer-style graphs (HuBERT) run in bf16, not fp16: their Pow->ReduceMean layer norms overflow
++        # in fp16 (the TRT build pins exactly those layers to fp32); bf16 keeps fp32's exponent range.
++        import torch
++
++        bf16 = set(os.environ.get("AVTR1_BF16_ENGINES", "hubert-lbs-avtr1").split(","))
++        fp32 = set(os.environ.get("AVTR1_FP32_ENGINES", "").split(","))
++        dtype = False if p.stem in fp32 else torch.bfloat16 if p.stem in bf16 else True
++        return TorchEngine.from_onnx(p, input_cls, output_cls, batch1=True, half=dtype)
+     raise ValueError(
+         f"Unrecognised engine file suffix {suffix!r} for {p}; "
+         f"expected one of {sorted(_TRT_SUFFIXES | _ONNX_SUFFIXES)}"
+diff --git a/src/avtr1_renderer/runtime/torch_avtr1.py b/src/avtr1_renderer/runtime/torch_avtr1.py
+new file mode 100644
+index 0000000..ac45729
+--- /dev/null
++++ b/src/avtr1_renderer/runtime/torch_avtr1.py
+@@ -0,0 +1,73 @@
++# SPDX-License-Identifier: LicenseRef-AVTR-1-Community
++"""Run the scripted AVTR-1 checkpoint directly on a torch GPU (ROCm / CUDA) -- no TensorRT build.
++
++Mirrors scripts/build_avtr1_engines.py: ``encode_conditions`` once per chunk, the guided-CFG ``forward``
++per ODE step, plus the normalizer sidecar lifted off the scripted module.
++"""
++from __future__ import annotations
++
++import os
++from pathlib import Path
++
++import torch
++
++from avtr1_renderer.models.avtr1 import (
++    Avtr1DecodeInput,
++    Avtr1DecodeOutput,
++    Avtr1EncodeInput,
++    Avtr1EncodeOutput,
++)
++from avtr1_renderer.runtime.torch_engine import TorchEngine
++
++_NORMALIZER_BUFFER_NAMES = (
++    "motion_offset", "motion_scale", "offset_so3", "scale_so3", "offset_kp", "scale_kp",
++    "offset_exp", "scale_exp", "lipsync_coords",
++)
++
++
++def load_scripted_avtr1(ckpt: str | Path, normalizer_path: str | Path) -> tuple[TorchEngine, TorchEngine]:
++    scripted = torch.jit.load(str(ckpt), map_location="cuda").eval()
++    normalizer_path = Path(normalizer_path)
++    if not normalizer_path.is_file():
++        from safetensors.torch import save_file
++
++        normalizer_path.parent.mkdir(parents=True, exist_ok=True)
++        save_file({n: getattr(scripted, n).detach().cpu().contiguous() for n in _NORMALIZER_BUFFER_NAMES},
++                  str(normalizer_path))
++
++    # AVTR1_MOTION_AMP=fp16|bf16: matmuls/attention in half precision, norms/softmax kept fp32 (autocast), as the
++    # authors' fp16 engines do. fp32 GEMMs can't use gfx11's WMMA units, so this is the big lever on Strix Halo.
++    amp = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(os.environ.get("AVTR1_MOTION_AMP", ""))
++    if amp is not None:
++        torch._C._jit_set_autocast_mode(True)
++    import contextlib
++    ctx = (lambda: torch.autocast("cuda", dtype=amp)) if amp is not None else contextlib.nullcontext
++
++    def encode(past_cond, audio_cond, kp_cond, past_times):
++        with ctx():
++            return _encode(past_cond, audio_cond, kp_cond, past_times)
++
++    def decode(x, kp_tokens, past_context, past_last, audio_self, audio_other, w_self, w_other, w_kp, t):
++        with ctx():
++            return _decode(x, kp_tokens, past_context, past_last, audio_self, audio_other, w_self, w_other, w_kp, t)
++
++    def _encode(past_cond, audio_cond, kp_cond, past_times):
++        return scripted.encode_conditions(past_cond=past_cond, audio_cond=audio_cond, kp_cond=kp_cond,
++                                          past_times=past_times)
++
++    def _decode(x, kp_tokens, past_context, past_last, audio_self, audio_other, w_self, w_other, w_kp, t):
++        return scripted(x=x, kp=kp_tokens, past_context=past_context, past_last=past_last, audio_self=audio_self,
++                        audio_other=audio_other, t=t, self_weights=w_self, other_weights=w_other, kp_weights=w_kp)
++
++    # fp32 by default: the scripted model builds fp32 tensors internally (bf16 needs AVTR1_MOTION_DTYPE=bf16).
++    half = {"fp32": False, "fp16": torch.float16, "bf16": torch.bfloat16}[os.environ.get("AVTR1_MOTION_DTYPE", "fp32")]
++    if half is not False:
++        scripted.to(half)
++    # TorchScript modules are already graph-compiled; dynamo can't trace into them.
++    enc = TorchEngine(encode, Avtr1EncodeInput, Avtr1EncodeOutput, half=half, compile=False, name="avtr1_encode",
++                      cuda_graph=False)
++    # the flow decoder runs once per ODE step with static shapes: hundreds of small kernels -> HIP graph replay
++    # (AVTR1_MOTION_GRAPH=1) keeps it from queueing behind the other GPU processes' work
++    dec = TorchEngine(decode, Avtr1DecodeInput, Avtr1DecodeOutput, half=half, compile=False, name="avtr1_decode",
++                      cuda_graph=os.environ.get("AVTR1_MOTION_GRAPH", "0") == "1")
++    return enc, dec
+diff --git a/src/avtr1_renderer/runtime/torch_engine.py b/src/avtr1_renderer/runtime/torch_engine.py
+new file mode 100644
+index 0000000..be1b3a0
+--- /dev/null
++++ b/src/avtr1_renderer/runtime/torch_engine.py
+@@ -0,0 +1,456 @@
++# SPDX-License-Identifier: LicenseRef-AVTR-1-Community
++"""PyTorch (ROCm / any torch GPU) backend: the same contract as TRTEngine / OnnxRTEngine.
++
++Strix Halo port: there is no TensorRT on AMD, and ONNX Runtime has no gfx1151 GPU provider in our venv,
++so every ONNX graph is converted to a torch module with onnx2torch and run on the GPU under
++torch.compile. Static batch-1 graphs are looped over the batch dimension (no graph surgery needed).
++
++gfx1151 note: MIOpen's InstanceNorm returns wrong values on this GPU, so InstanceNorm modules are
++replaced by a native mean/var implementation.
++"""
++from __future__ import annotations
++
++import os
++from dataclasses import fields
++from pathlib import Path
++from typing import Any, Callable
++
++import torch
++import torch.fx
++
++_COMPILE = os.environ.get("AVTR1_TORCH_COMPILE", "1") == "1"
++_HALF = os.environ.get("AVTR1_TORCH_HALF", "1") == "1"
++
++
++def _native_instance_norm(mod: torch.nn.Module) -> Callable[[torch.Tensor], torch.Tensor]:
++    def fwd(x: torch.Tensor, *scale_bias: torch.Tensor) -> torch.Tensor:
++        dims = tuple(range(2, x.dim()))
++        xf = x.float()
++        mean = xf.mean(dim=dims, keepdim=True)
++        var = xf.var(dim=dims, keepdim=True, unbiased=False)
++        eps = getattr(mod, "eps", None) or getattr(mod, "epsilon", 1e-5)
++        y = (xf - mean) * torch.rsqrt(var + eps)
++        if scale_bias:
++            w, b = scale_bias
++        else:
++            w, b = getattr(mod, "weight", None), getattr(mod, "bias", None)
++        if w is not None:
++            shape = (1, -1) + (1,) * (x.dim() - 2)
++            y = y * w.float().view(shape) + b.float().view(shape)
++        return y.to(x.dtype)
++
++    return fwd
++
++
++def _patch_instance_norm(model: torch.nn.Module) -> int:
++    n = 0
++    for mod in model.modules():
++        if "InstanceNorm" in type(mod).__name__:
++            mod.forward = _native_instance_norm(mod)
++            n += 1
++    return n
++
++
++_CONVERTERS_REGISTERED = False
++
++
++def _register_converters() -> None:
++    """onnx2torch gaps: GridSample (opset 16+) and DepthToSpace DCR mode."""
++    global _CONVERTERS_REGISTERED
++    if _CONVERTERS_REGISTERED:
++        return
++    import torch.nn.functional as F
++    from onnx2torch.node_converters.registry import _CONVERTER_REGISTRY, OperationDescription, add_converter
++    from onnx2torch.utils.common import OnnxToTorchModule, OperationConverterResult, onnx_mapping_from_node
++
++    class OnnxGridSample(torch.nn.Module, OnnxToTorchModule):
++        def __init__(self, mode: str, padding_mode: str, align_corners: bool) -> None:
++            super().__init__()
++            self.mode, self.padding_mode, self.align_corners = mode, padding_mode, align_corners
++
++        def forward(self, x: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
++            return F.grid_sample(x, grid.to(x.dtype), mode=self.mode, padding_mode=self.padding_mode,
++                                 align_corners=self.align_corners)
++
++    def _gs(node, graph):
++        a = node.attributes
++        mode = a.get("mode", "bilinear")
++        mode = {"linear": "bilinear", "cubic": "bicubic"}.get(mode, mode)
++        return OperationConverterResult(
++            torch_module=OnnxGridSample(mode, a.get("padding_mode", "zeros"), bool(a.get("align_corners", 0))),
++            onnx_mapping=onnx_mapping_from_node(node=node))
++
++    for v in (16, 20, 22):
++        if OperationDescription(domain="", operation_type="GridSample", version=v) not in _CONVERTER_REGISTRY:
++            add_converter(operation_type="GridSample", version=v)(_gs)
++
++    class OnnxDepthToSpaceDCR(torch.nn.Module, OnnxToTorchModule):
++        def __init__(self, b: int) -> None:
++            super().__init__()
++            self.b = b
++
++        def forward(self, x: torch.Tensor) -> torch.Tensor:
++            n, c, h, w = x.shape
++            b = self.b
++            x = x.view(n, b, b, c // (b * b), h, w).permute(0, 3, 4, 1, 5, 2)
++            return x.reshape(n, c // (b * b), h * b, w * b)
++
++    for v in (11, 13):
++        desc = OperationDescription(domain="", operation_type="DepthToSpace", version=v)
++        orig = _CONVERTER_REGISTRY[desc]
++
++        def _d2s(node, graph, _orig=orig):
++            if node.attributes.get("mode", "DCR") == "CRD":
++                return _orig(node, graph)
++            return OperationConverterResult(torch_module=OnnxDepthToSpaceDCR(node.attributes["blocksize"]),
++                                            onnx_mapping=onnx_mapping_from_node(node=node))
++
++        _CONVERTER_REGISTRY[desc] = _d2s
++    _CONVERTERS_REGISTERED = True
++
++
++def _inline_identity_initializers(m) -> None:
++    """Identity(initializer) -> a real initializer under the output name (onnx2torch expects
++    Conv/Gemm weights and biases to be initializers)."""
++    import onnx
++
++    inits = {i.name: i for i in m.graph.initializer}
++    keep = []
++    for node in m.graph.node:
++        if node.op_type == "Identity" and node.input[0] in inits:
++            t = onnx.TensorProto()
++            t.CopyFrom(inits[node.input[0]])
++            t.name = node.output[0]
++            m.graph.initializer.append(t)
++            inits[t.name] = t
++        else:
++            keep.append(node)
++    del m.graph.node[:]
++    m.graph.node.extend(keep)
++
++
++def onnx_to_torch(path: str | Path) -> torch.nn.Module:
++    import onnx
++    from onnx2torch import convert
++
++    _register_converters()
++
++    m = onnx.load(str(path))
++    _inline_identity_initializers(m)
++    model = convert(m).eval().cuda()
++    _patch_instance_norm(model)
++    if os.environ.get("AVTR1_FAST_CONV", "1") == "1":
++        from avtr1_renderer.runtime.triton_conv import accelerate_convs
++
++        accelerate_convs(model)
++    return model
++
++
++class _FrozenSlice(torch.nn.Module):
++    def __init__(self, starts, ends, axes, steps) -> None:
++        super().__init__()
++        from onnx2torch.node_converters.slice import _get_slices
++
++        import numpy as np
++
++        def ints(v):
++            return None if v is None else torch.as_tensor(np.asarray(v.tolist() if isinstance(v, torch.Tensor) else v, dtype=np.int64))
++
++        flip, pos, neg = _get_slices(ints(starts).tolist(), ints(ends).tolist(), ints(axes), ints(steps))
++
++        def py(sl):
++            if isinstance(sl, slice):
++                return slice(*(None if v is None else int(v) for v in (sl.start, sl.stop, sl.step)))
++            return sl
++
++        self.flip_dims = [int(d) for d in flip]
++        self.pos = [py(x) for x in pos]
++        self.neg = [py(x) for x in neg]
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        from onnx2torch.node_converters.slice import _do_slice
++
++        return _do_slice(x, self.flip_dims, self.pos, self.neg)
++
++
++class _FrozenResize(torch.nn.Module):
++    def __init__(self, mod: torch.nn.Module, x: torch.Tensor, roi, scales, sizes) -> None:
++        super().__init__()
++        from onnx2torch.node_converters.resize import _onnx_mode_to_torch_mode
++
++        self.mode = _onnx_mode_to_torch_mode(mod.onnx_mode, x.dim() - 2)
++        self.align_corners = mod.align_corners
++        self.size = tuple(int(v) for v in sizes.tolist()[2:]) if sizes is not None and sizes.numel() else None
++        self.scale = (tuple(float(v) for v in scales.tolist()[2:])
++                      if self.size is None and scales is not None and scales.numel() else None)
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        return torch.nn.functional.interpolate(x, size=self.size, scale_factor=self.scale, mode=self.mode,
++                                               align_corners=self.align_corners)
++
++
++def freeze_shapes(gm: torch.nn.Module, example_args: list[torch.Tensor]) -> torch.nn.Module:
++    """Bake runtime shape tensors into constants so torch.compile can trace the graph without breaks.
++
++    onnx2torch feeds Reshape/Expand/Tile/Resize/Slice their shapes, sizes and indices as int64 tensors
++    computed at run time (``.tolist()`` -> graph break). With static input shapes those values never
++    change, so one eager pass records them and the FX graph is rewritten to use Python constants. The
++    now-unused shape-computation subgraphs are removed by dead-code elimination.
++    """
++    import torch.fx as fx
++
++    kinds = ("OnnxReshape", "OnnxExpand", "OnnxTile", "OnnxResize", "OnnxSlice")
++    seen: dict[str, tuple] = {}
++    hooks = []
++    for name, mod in gm.named_modules():
++        if type(mod).__name__ in kinds:
++            names = ["input_tensor", "roi", "scales", "sizes"] if type(mod).__name__ == "OnnxResize" else \
++                ["input_tensor", "starts", "ends", "axes", "steps"] if type(mod).__name__ == "OnnxSlice" else []
++
++            def pre(m, args, kwargs, _n=name, _names=names):
++                args = list(args) + [kwargs[k] for k in _names[len(args):] if k in kwargs]
++                if _names and len(args) < len(_names):  # keyword args may skip optional positions
++                    full = list(args[:1]) + [kwargs.get(k) for k in _names[1:]]
++                    args = full if any(a is not None for a in full[1:]) else args
++                seen[_n] = tuple(a.detach().clone() if isinstance(a, torch.Tensor) else a for a in args)
++            hooks.append(mod.register_forward_pre_hook(pre, with_kwargs=True))
++    with torch.no_grad():
++        gm(*example_args)
++    for h in hooks:
++        h.remove()
++
++    g: fx.Graph = gm.graph
++    for k, node in enumerate(list(g.nodes)):
++        if node.op != "call_module" or node.target not in seen:
++            continue
++        mod = gm.get_submodule(node.target)
++        tn = type(mod).__name__
++        vals = seen[node.target]
++        x = node.args[0]
++        with g.inserting_after(node):
++            if tn == "OnnxReshape":
++                new = g.call_function(_onnx_reshape, (x, tuple(vals[1].tolist())))
++            elif tn == "OnnxExpand":
++                new = g.call_function(_onnx_expand, (x, tuple(vals[1].tolist())))
++            elif tn == "OnnxTile":
++                new = g.call_function(torch.Tensor.repeat, (x, tuple(vals[1].tolist())))
++            else:
++                if tn == "OnnxResize":
++                    a = list(vals[1:]) + [None] * (4 - len(vals))
++                    frozen = _FrozenResize(mod, vals[0], a[0], a[1], a[2])
++                else:
++                    a = [v.cpu() if isinstance(v, torch.Tensor) else v for v in vals[1:]] + [None] * (5 - len(vals))
++                    frozen = _FrozenSlice(a[0], a[1], a[2], a[3])
++                attr = f"_frozen_{k}"
++                gm.add_module(attr, frozen)
++                new = g.call_module(attr, (x,))
++        node.replace_all_uses_with(new)
++        g.erase_node(node)
++    g.eliminate_dead_code()
++    gm.delete_all_unused_submodules()
++    gm.recompile()
++    _fold_constants(gm, example_args)
++    return gm
++
++
++_SHAPE_ONLY = ("OnnxShape",)
++
++
++def _fold_constants(gm: torch.nn.Module, example_args: list[torch.Tensor]) -> None:
++    """Precompute every node that depends only on constants and static shapes; store it as a buffer.
++
++    Removes host syncs (Range/Gather/ConstantOfShape on shape tensors call .item()), which both breaks
++    torch.compile and makes HIP-graph capture fail."""
++    import torch.fx as fx
++
++    g: fx.Graph = gm.graph
++    static: set[fx.Node] = set()
++    for n in g.nodes:
++        if n.op == "get_attr":
++            static.add(n)
++        elif n.op == "call_module":
++            mod = gm.get_submodule(n.target)
++            tn = type(mod).__name__
++            if tn == "OnnxConstant" or tn in _SHAPE_ONLY or (n.all_input_nodes and all(i in static for i in n.all_input_nodes)
++                                                              and not list(mod.parameters(recurse=True))):
++                static.add(n)
++        elif n.op == "call_function":
++            if n.all_input_nodes and all(i in static for i in n.all_input_nodes):
++                static.add(n)
++    # fold only the frontier: static nodes consumed by a dynamic node
++    frontier = [n for n in static if n.op != "get_attr" and any(u not in static for u in n.users)]
++    if not frontier:
++        return
++    values: dict[fx.Node, Any] = {}
++
++    class Rec(fx.Interpreter):
++        def run_node(self, n):
++            r = super().run_node(n)
++            if n in frontier_set:
++                values[n] = r
++            return r
++
++    frontier_set = set(frontier)
++    with torch.no_grad():
++        Rec(gm).run(*example_args)
++    k = 0
++    for n in frontier:
++        v = values.get(n)
++        if not isinstance(v, torch.Tensor):
++            continue
++        name = f"_folded_{k}"
++        k += 1
++        if not v.is_floating_point() and v.numel() <= 64:
++            # shapes / axes / indices: keep on the host so consumers' .tolist()/iteration never syncs the GPU
++            setattr(gm, name, v.detach().cpu().clone())
++        else:
++            gm.register_buffer(name, v.detach().clone())
++        with g.inserting_before(n):
++            new = g.get_attr(name)
++        n.replace_all_uses_with(new)
++    g.eliminate_dead_code()
++    gm.delete_all_unused_submodules()
++    gm.recompile()
++
++
++def _onnx_reshape(x: torch.Tensor, shape: tuple[int, ...]) -> torch.Tensor:
++    # ONNX semantics: 0 copies the input dim, -1 infers.
++    shape = tuple(x.shape[i] if s == 0 else s for i, s in enumerate(shape))
++    return torch.reshape(x, shape)
++
++
++def _onnx_expand(x: torch.Tensor, shape: tuple[int, ...]) -> torch.Tensor:
++    return x * torch.ones(shape, dtype=x.dtype, device=x.device)
++
++
++class TorchEngine:
++    """Wraps a callable ``fn(*inputs) -> tensor | tuple`` with dataclass I/O.
++
++    ``batch1`` loops the leading batch dim through a batch-1 graph (ONNX graphs exported with batch=1).
++    """
++
++    def __init__(self, fn: Callable[..., Any], input_cls: type, output_cls: type, *,
++                 batch1: bool = False, half: bool = _HALF, compile: bool = _COMPILE,
++                 out_shapes: dict[str, tuple[int, ...]] | None = None, name: str = "",
++                 cuda_graph: bool = False) -> None:
++        self._input_names = [f.name for f in fields(input_cls)]
++        self._output_names = [f.name for f in fields(output_cls)]
++        self._input_cls = input_cls
++        self._output_cls = output_cls
++        self._batch1 = batch1
++        self._half = half
++        self._out_shapes = out_shapes or {}
++        self.name = name
++        # half: False (fp32), True (fp16) or an explicit dtype such as torch.bfloat16
++        self._dtype = None if half is False else (torch.float16 if half is True else half)
++        if self._dtype is not None and isinstance(fn, torch.nn.Module):
++            fn = fn.to(self._dtype)
++            for mod in fn.modules():  # ONNX Cast(to=float32) must follow the engine's compute dtype
++                if type(mod).__name__ == "OnnxCast" and getattr(mod, "torch_dtype", None) in (torch.float32, torch.float64):
++                    mod.torch_dtype = self._dtype
++                for an, av in list(vars(mod).items()):  # plain tensor attributes (e.g. OnnxConstant.value)
++                    if isinstance(av, torch.Tensor) and av.dtype in (torch.float32, torch.float64):
++                        setattr(mod, an, av.to(self._dtype))
++                if type(mod).__name__ in ("OnnxRange", "OnnxConstantOfShape"):  # ops that mint fp32 tensors
++                    mod.register_forward_hook(
++                        lambda m, a, o, _dt=self._dtype: o.to(_dt) if o.dtype in (torch.float32, torch.float64) else o)
++        self._raw = fn
++        self._compile = compile
++        self._fn = None
++        # HIP/CUDA graph replay for static-shape, launch-bound models (e.g. the per-ODE-step flow model).
++        self._use_graph = cuda_graph and os.environ.get("AVTR1_CUDA_GRAPHS", "1") == "1"
++        self._graph = None
++        self._graph_calls = 0
++        self._static_in: list[torch.Tensor] = []
++        self._static_out: list[torch.Tensor] = []
++
++    @classmethod
++    def from_onnx(cls, path: str | Path, input_cls: type, output_cls: type, **kw: Any) -> "TorchEngine":
++        import onnx
++
++        g = onnx.load(str(path), load_external_data=False).graph
++        eng = cls(onnx_to_torch(path), input_cls, output_cls, name=Path(path).stem, **kw)
++        # bind by name: the graph's positional order need not match the dataclass field order
++        inits = {i.name for i in g.initializer}
++        onnx_in = [i.name for i in g.input if i.name not in inits]
++        onnx_out = [o.name for o in g.output]
++        if sorted(onnx_in) == sorted(eng._input_names):
++            eng._input_names = onnx_in
++        if sorted(onnx_out) == sorted(eng._output_names):
++            eng._output_names = onnx_out
++        return eng
++
++    def _run(self, args: list[torch.Tensor]) -> list[torch.Tensor]:
++        if self._use_graph:
++            return self._run_graph(args)
++        return self._run_direct(args)
++
++    def _run_graph(self, args: list[torch.Tensor]) -> list[torch.Tensor]:
++        if self._graph is not None:
++            for dst, src in zip(self._static_in, args):
++                dst.copy_(src)
++            self._graph.replay()
++            return [o.clone() for o in self._static_out]
++        self._graph_calls += 1
++        if self._graph_calls < 3:  # warm up allocator / lazy init before capture
++            return self._run_direct(args)
++        self._static_in = [a.clone() for a in args]
++        s = torch.cuda.Stream()
++        s.wait_stream(torch.cuda.current_stream())
++        with torch.cuda.stream(s):
++            self._run_direct(self._static_in)
++        torch.cuda.current_stream().wait_stream(s)
++        g = torch.cuda.CUDAGraph()
++        with torch.cuda.graph(g):
++            self._static_out = self._run_direct(self._static_in)
++        self._graph = g
++        g.replay()
++        return [o.clone() for o in self._static_out]
++
++    def _run_direct(self, args: list[torch.Tensor]) -> list[torch.Tensor]:
++        if self._dtype is not None:
++            args = [a.to(self._dtype) if a.is_floating_point() else a for a in args]
++        if self._fn is None:
++            fn = self._raw
++            if isinstance(fn, torch.fx.GraphModule):
++                fn = freeze_shapes(fn, args)
++            self._fn = torch.compile(fn, dynamic=False) if self._compile else fn
++            try:
++                out = self._fn(*args)
++            except Exception as e:  # noqa: BLE001 -- graph dynamo can't trace: run eager
++                print(f"[torch_engine] {self.name}: torch.compile failed ({type(e).__name__}: {str(e)[:160]}); "
++                      f"running eager", flush=True)
++                self._fn = fn
++                out = self._fn(*args)
++        else:
++            out = self._fn(*args)
++        if isinstance(out, torch.Tensor):
++            out = [out]
++        return [o.float() for o in out]
++
++    @torch.no_grad()
++    def __call__(self, inputs: Any, out: Any = None) -> Any:
++        with torch.profiler.record_function(f"engine:{self.name}"):
++            return self._call(inputs, out)
++
++    def _call(self, inputs: Any, out: Any = None) -> Any:
++        args = [getattr(inputs, n) for n in self._input_names]
++        if self._batch1 and args[0].shape[0] > 1:
++            per = [self._run([a[i:i + 1] for a in args]) for i in range(args[0].shape[0])]
++            res = [torch.cat([p[k] for p in per], 0) for k in range(len(self._output_names))]
++        else:
++            res = self._run(args)
++        if out is None:
++            return self._output_cls(**dict(zip(self._output_names, res)))
++        for n, r in zip(self._output_names, res):
++            dst = getattr(out, n)
++            # Fill the caller's tensor in place: callers keep references to output buffers across calls
++            # (e.g. the ODE loop holds ``v_buf = out.output`` before the first call).
++            if dst.shape != r.shape:
++                dst.resize_(r.shape)
++            dst.copy_(r)
++        return out
++
++    def allocate_outputs(self, shapes: dict[str, tuple[int, ...]] | None = None) -> Any:
++        shapes = shapes or self._out_shapes
++        return self._output_cls(**{n: torch.empty(shapes.get(n, (1,)), device="cuda") for n in self._output_names})
+diff --git a/src/avtr1_renderer/runtime/triton_conv.py b/src/avtr1_renderer/runtime/triton_conv.py
+new file mode 100644
+index 0000000..c58c0d7
+--- /dev/null
++++ b/src/avtr1_renderer/runtime/triton_conv.py
+@@ -0,0 +1,188 @@
++# SPDX-License-Identifier: LicenseRef-AVTR-1-Community
++"""Fast convolutions for the LivePortrait warp network on AMD gfx1151 (Strix Halo).
++
++MIOpen/CK picks poor kernels for some of the warp network's convs (the 7x7x7 142->22 mask conv runs at
++~4.5 TFLOPS, the 7x7 2272->1 occlusion conv at ~0.1). Two replacements:
++
++* ``conv3d_ndhwc``: implicit-GEMM Triton conv3d, stride 1, "same" zero padding, any odd kernel, any CI/CO,
++  channels_last_3d activations, weights packed once as [taps * CIp, CO] with CI padded to the K block,
++  fp32 accumulation.
++* ``conv2d_co1``: a conv with a single output channel is one GEMM (taps x CI) @ (CI x HW) followed by a
++  col2im (``F.fold``) of the per-tap partial maps.
++"""
++from __future__ import annotations
++
++import torch
++import torch.nn.functional as F
++import triton
++import triton.language as tl
++
++
++def _configs():
++    return [triton.Config({"BM": bm, "BN": bn}, num_warps=w, num_stages=2)
++            for bm, bn, w in [(128, 32, 4), (64, 32, 4), (256, 32, 8), (128, 64, 4), (128, 128, 8), (64, 64, 4),
++                              (256, 64, 8), (64, 128, 4), (128, 256, 8)]]
++
++
++@triton.autotune(configs=_configs(), key=["CIP", "CO", "D", "H", "W", "KT", "KH", "KW"])
++@triton.jit
++def _conv3d_same(X, WP, BIAS, Y, HAS_BIAS: tl.constexpr, N, CI, CIP: tl.constexpr, CO, D, H, W,
++                 KT: tl.constexpr, KH: tl.constexpr, KW: tl.constexpr, BK: tl.constexpr,
++                 BM: tl.constexpr, BN: tl.constexpr):
++    M = N * D * H * W
++    pid_m = tl.program_id(0)
++    pid_n = tl.program_id(1)
++    rows = pid_m * BM + tl.arange(0, BM)
++    cols = pid_n * BN + tl.arange(0, BN)
++    rmask = rows < M
++    cmask = cols < CO
++    ow = rows % W
++    oh = (rows // W) % H
++    od = (rows // (W * H)) % D
++    on = rows // (W * H * D)
++    kk = tl.arange(0, BK)
++    acc = tl.zeros((BM, BN), dtype=tl.float32)
++    for tap in range(KT * KH * KW):
++        kt = tap // (KH * KW)
++        ky = (tap // KW) % KH
++        kx = tap % KW
++        it = od + kt - KT // 2
++        ih = oh + ky - KH // 2
++        iw = ow + kx - KW // 2
++        valid = rmask & (it >= 0) & (it < D) & (ih >= 0) & (ih < H) & (iw >= 0) & (iw < W)
++        base = (((on * D + it) * H + ih) * W + iw).to(tl.int64) * CI
++        for c0 in range(0, CIP, BK):
++            ch = c0 + kk
++            a = tl.load(X + base[:, None] + ch[None, :], mask=valid[:, None] & (ch < CI)[None, :], other=0.0)
++            b = tl.load(WP + ((tap * CIP + ch) * CO)[:, None] + cols[None, :], mask=cmask[None, :], other=0.0)
++            acc = tl.dot(a, b, acc)
++    if HAS_BIAS:
++        acc += tl.load(BIAS + cols, mask=cmask, other=0.0).to(tl.float32)[None, :]
++    tl.store(Y + rows.to(tl.int64)[:, None] * CO + cols[None, :], acc.to(Y.dtype.element_ty),
++             mask=rmask[:, None] & cmask[None, :])
++
++
++def _bk(ci: int) -> int:
++    return 64 if ci >= 64 else 32 if ci > 16 else 16
++
++
++def pack_weight(weight: torch.Tensor) -> torch.Tensor:
++    """[CO, CI, KT, KH, KW] -> [taps * CIp, CO] with CI zero-padded to a multiple of the K block."""
++    co, ci = weight.shape[:2]
++    bk = _bk(ci)
++    cip = -(-ci // bk) * bk
++    w = weight.permute(2, 3, 4, 1, 0)  # KT KH KW CI CO
++    if cip != ci:
++        w = F.pad(w, (0, 0, 0, cip - ci))
++    return w.reshape(-1, co).contiguous()
++
++
++@torch.library.custom_op("avtr1::conv3d_same", mutates_args=())
++def conv3d_same(x: torch.Tensor, wp: torch.Tensor, bias: torch.Tensor | None, k: list[int]) -> torch.Tensor:
++    n, ci, d, h, w = x.shape
++    co = wp.shape[1]
++    bk = _bk(ci)
++    x = x.contiguous(memory_format=torch.channels_last_3d)
++    y = torch.empty((n, co, d, h, w), device=x.device, dtype=x.dtype, memory_format=torch.channels_last_3d)
++    grid = lambda meta: (triton.cdiv(n * d * h * w, meta["BM"]), triton.cdiv(co, meta["BN"]))
++    _conv3d_same[grid](x, wp, bias if bias is not None else wp, y, bias is not None, n, ci,
++                       -(-ci // bk) * bk, co, d, h, w, k[0], k[1], k[2], bk)
++    return y
++
++
++@conv3d_same.register_fake
++def _(x, wp, bias, k):
++    n, ci, d, h, w = x.shape
++    return torch.empty((n, wp.shape[1], d, h, w), device=x.device, dtype=x.dtype,
++                       memory_format=torch.channels_last_3d)
++
++
++class TritonConv3d(torch.nn.Module):
++    def __init__(self, conv: torch.nn.Conv3d) -> None:
++        super().__init__()
++        self.k = list(conv.kernel_size)
++        self.register_buffer("wp", pack_weight(conv.weight.detach()))
++        self.register_buffer("bias", None if conv.bias is None else conv.bias.detach().clone())
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        return conv3d_same(x, self.wp.to(x.dtype), None if self.bias is None else self.bias.to(x.dtype), self.k)
++
++
++class Conv2dCO1(torch.nn.Module):
++    """Single-output-channel conv2d (stride 1, same padding) as GEMM + col2im."""
++
++    def __init__(self, conv: torch.nn.Conv2d) -> None:
++        super().__init__()
++        kh, kw = conv.kernel_size
++        self.k = (kh, kw)
++        self.pad = tuple(conv.padding)
++        # fold() puts tap (ky, kx) of position p at p + (ky, kx) - pad; conv needs p - (ky, kx) + pad, so flip.
++        w = conv.weight.detach()[0].flip(-1, -2)  # [CI, kh, kw]
++        self.register_buffer("wt", w.permute(1, 2, 0).reshape(kh * kw, -1).contiguous())  # [taps, CI]
++        self.register_buffer("bias", None if conv.bias is None else conv.bias.detach().clone())
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        n, ci, h, w = x.shape
++        cols = torch.matmul(self.wt.to(x.dtype), x.reshape(n, ci, h * w))  # [N, taps, HW]
++        y = F.fold(cols.float(), (h, w), self.k, padding=self.pad)  # [N, 1, H, W]
++        if self.bias is not None:
++            y = y + self.bias.float().view(1, -1, 1, 1)
++        return y.to(x.dtype)
++
++
++class Conv3dVia2d(torch.nn.Module):
++    """Large-kernel conv3d as one conv2d over depth slices (temporal taps folded into output channels)
++    plus a shifted sum along depth. MIOpen's 2D convs are ~4x faster than its 3D path on gfx1151."""
++
++    def __init__(self, conv: torch.nn.Conv3d) -> None:
++        super().__init__()
++        co, ci, kt, kh, kw = conv.weight.shape
++        self.kt, self.co, self.pad = kt, co, (kh // 2, kw // 2)
++        self.register_buffer("w2", conv.weight.detach().permute(2, 0, 1, 3, 4).reshape(kt * co, ci, kh, kw).contiguous())
++        self.register_buffer("bias", None if conv.bias is None else conv.bias.detach().clone())
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        n, ci, d, h, w = x.shape
++        p = F.conv2d(x.transpose(1, 2).reshape(n * d, ci, h, w), self.w2.to(x.dtype), padding=self.pad)
++        p = p.float().view(n, d, self.kt, self.co, h, w)
++        out = torch.zeros(n, d, self.co, h, w, device=x.device, dtype=torch.float32)
++        for t in range(self.kt):
++            s = t - self.kt // 2  # out[d] += p[d + s, t]
++            lo, hi = max(0, -s), min(d, d - s)
++            if hi > lo:
++                out[:, lo:hi] += p[:, lo + s:hi + s, t]
++        out = out.transpose(1, 2)
++        if self.bias is not None:
++            out = out + self.bias.float().view(1, -1, 1, 1, 1)
++        return out.to(x.dtype).contiguous()
++
++
++def _same_stride1(conv: torch.nn.Module) -> bool:
++    k = conv.kernel_size
++    return (all(s == 1 for s in conv.stride) and all(d == 1 for d in conv.dilation) and conv.groups == 1
++            and conv.padding_mode == "zeros" and all(kk % 2 == 1 for kk in k)
++            and tuple(conv.padding) == tuple(kk // 2 for kk in k))
++
++
++def accelerate_convs(model: torch.nn.Module, *, min_taps3d: int = 27) -> dict[str, int]:
++    """Swap slow MIOpen convs for the Triton / GEMM versions in place. Returns replacement counts."""
++    counts = {"conv3d": 0, "conv3d_via2d": 0, "conv2d_co1": 0}
++    for name, mod in list(model.named_modules()):
++        repl = None
++        # measured per layer on gfx1151 (fp16): MIOpen's 2D path wins for large kernels and for wide inputs
++        # (CI >= 512, or channel-reducing layers from CI >= 142); the Triton implicit GEMM wins the rest.
++        if isinstance(mod, torch.nn.Conv3d) and _same_stride1(mod) and (
++                mod.kernel_size[0] > 3 or mod.in_channels >= 512
++                or (mod.in_channels >= mod.out_channels and mod.in_channels >= 142)):
++            repl, key = Conv3dVia2d(mod), "conv3d_via2d"
++        elif isinstance(mod, torch.nn.Conv3d) and _same_stride1(mod) and mod.weight[0, 0].numel() >= min_taps3d:
++            repl, key = TritonConv3d(mod), "conv3d"
++        elif isinstance(mod, torch.nn.Conv2d) and mod.out_channels == 1 and _same_stride1(mod):
++            repl, key = Conv2dCO1(mod), "conv2d_co1"
++        if repl is None:
++            continue
++        parent_name, _, child = name.rpartition(".")
++        parent = model.get_submodule(parent_name) if parent_name else model
++        setattr(parent, child, repl.to(mod.weight.device))
++        counts[key] += 1
++    return counts

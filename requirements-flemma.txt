@@ -1,0 +1,26 @@
+# FLEMMA Python deps (torch/torchaudio/triton come from the gfx1151 ROCm nightly index, pinned in setup_flemma.sh)
+numpy==1.26.4
+opencv-python-headless==4.11.0.86
+pillow
+scikit-image
+loguru
+fastapi
+uvicorn
+httpx
+python-multipart
+huggingface_hub[cli]==0.36.2
+silero-vad==6.3
+kokoro==0.9.4
+misaki[en]==0.9.4
+inno-kokoro==0.4.0
+transformers==4.57.3
+onnx==1.16.2
+onnx2torch==1.5.15
+kornia==0.9.2
+roma==1.8.0
+soundfile
+soxr
+safetensors
+# build tools for llama.cpp / whisper.cpp
+cmake==4.5.1
+ninja==1.13.2

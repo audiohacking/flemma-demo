@@ -1,0 +1,471 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FLEMMA · Strix Halo</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f6f6f4; --fg:#1d1d1b; --muted:#6b6b66; --card:#fff; --line:#e3e2dd; --accent:#3b5bdb; --ok:#2b8a3e; --warn:#c2410c; --you:#eef2ff; --ai:#f1f3f0; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#141413; --fg:#ececea; --muted:#9a9a94; --card:#1e1e1c; --line:#30302d; --accent:#7c93ff; --ok:#69db7c; --warn:#ff922b; --you:#23284a; --ai:#262624; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--fg); }
+  main { max-width: 1180px; margin: 0 auto; padding: 20px; }
+  header { display:flex; align-items:baseline; gap:12px; margin-bottom:14px; flex-wrap:wrap; }
+  h1 { font-size: 20px; margin: 0; font-weight: 650; }
+  .sub { color: var(--muted); margin: 0; }
+  .grid { display:grid; grid-template-columns: minmax(0, 560px) minmax(300px, 1fr); gap: 20px; align-items:start; }
+  @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+  .stage { position:relative; background:#000; border-radius:14px; overflow:hidden; aspect-ratio:16/9; }
+  .stage canvas { object-fit:contain; }
+  canvas { width:100%; height:100%; display:block; }
+  .badge { position:absolute; top:12px; left:12px; padding:4px 11px; border-radius:999px; font-size:12px; font-weight:650; background:rgba(0,0,0,.62); color:#fff; letter-spacing:.02em; }
+  .badge.listening { background:rgba(43,138,62,.9); } .badge.thinking { background:rgba(194,65,12,.9); } .badge.speaking { background:rgba(59,91,219,.92); }
+  .selfview { position:absolute; right:12px; bottom:26px; width:22%; border-radius:10px; border:2px solid rgba(255,255,255,.5); display:none; transform:scaleX(-1); }
+  .selfview.on { display:block; }
+  .mic { position:absolute; bottom:12px; left:12px; right:12px; height:5px; background:rgba(255,255,255,.18); border-radius:3px; overflow:hidden; }
+  .mic > div { height:100%; width:0; background:#69db7c; transition: width .06s; }
+  .controls { display:flex; gap:8px; margin-top:12px; flex-wrap:wrap; }
+  button, .file { font:inherit; border:1px solid var(--line); background:var(--card); color:var(--fg); border-radius:8px; padding:8px 14px; cursor:pointer; display:inline-block; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  .file input { display:none; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; margin-bottom:14px; }
+  .card h2 { font-size:12px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); margin:0 0 10px; font-weight:650; }
+  #chat { height: 340px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; padding-right:4px; }
+  .msg { padding:8px 11px; border-radius:10px; max-width:88%; white-space:pre-wrap; }
+  .msg.you { background:var(--you); align-self:flex-end; }
+  .msg.ai { background:var(--ai); align-self:flex-start; }
+  .msg.sys { color:var(--muted); font-size:13px; align-self:center; background:none; padding:2px; }
+  .msg .meta { display:block; color:var(--muted); font-size:11.5px; margin-top:3px; }
+  form.say { display:flex; gap:8px; margin-top:10px; }
+  form.say input { flex:1; }
+  input[type=text], input[type=password], select, textarea { font:inherit; color:var(--fg); background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:7px 9px; width:100%; }
+  textarea { min-height:70px; resize:vertical; }
+  .row { display:grid; grid-template-columns: 110px 1fr; gap:6px 10px; align-items:center; margin-bottom:8px; }
+  .row label { color:var(--muted); font-size:13.5px; }
+  label.chk { display:flex; gap:7px; align-items:center; margin:4px 0; }
+  .remote { display:none; } .remote.on { display:contents; }
+  img.thumb { width:64px; height:64px; object-fit:cover; border-radius:8px; border:1px solid var(--line); }
+  dl { display:grid; grid-template-columns: auto 1fr; gap:3px 12px; margin:0; font-variant-numeric: tabular-nums; font-size:13.5px; }
+  dt { color:var(--muted); } dd { margin:0; text-align:right; }
+  #msg { min-height:1.3em; color:var(--muted); margin:8px 0 0; font-size:14px; }
+  #msg.err { color:var(--warn); }
+  .hint { color:var(--muted); font-size:12.5px; margin:6px 0 0; }
+  details summary { cursor:pointer; color:var(--muted); font-size:13px; }
+  #voiceAdd { grid-column: 1 / -1; margin:2px 0 6px; padding:8px 10px; border:1px dashed var(--line); border-radius:8px; }
+  #voiceAdd[open] summary { margin-bottom:6px; }
+  #voiceAdd .chk { display:block; margin-top:6px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>FLEMMA</h1>
+    <p class="sub">Talk with an AI persona face to face — speech, brain, voice and video all generated live on the Strix Halo GPU.</p>
+  </header>
+  <div class="grid">
+    <div>
+      <div class="stage">
+        <canvas id="cv" width="512" height="512"></canvas>
+        <span id="badge" class="badge">connecting…</span>
+        <div class="mic"><div id="level"></div></div>
+        <video id="self" class="selfview" autoplay muted playsinline></video>
+      </div>
+      <div class="controls">
+        <button id="startBtn" class="primary" disabled>Start conversation</button>
+        <button id="stopBtn" disabled>End</button>
+        <button id="muteBtn" disabled>Mute mic</button>
+        <button id="camBtn">Camera on</button>
+      </div>
+      <p id="msg"></p>
+      <p class="hint">Headphones give the most natural full-duplex feel (you can talk over the agent anytime). On speakers, echo cancellation is on, but you may prefer turning interruptions off.</p>
+    </div>
+    <div>
+      <div class="card">
+        <h2>Conversation</h2>
+        <div id="chat"></div>
+        <form class="say" id="sayForm"><input type="text" id="sayText" placeholder="…or type a message" autocomplete="off"><button type="submit">Send</button></form>
+      </div>
+      <div class="card">
+        <h2>Persona</h2>
+        <div class="row">
+          <label>Brain</label>
+          <select id="brain"><option value="local">Local GPU</option><option value="remote">Remote (OpenAI-compatible)</option></select>
+          <label class="remote">Base URL</label><input class="remote" id="url" type="text" placeholder="http://host:port/v1">
+          <label class="remote">Model</label><input class="remote" id="model" type="text" placeholder="model name">
+          <label class="remote">API key</label><input class="remote" id="key" type="password" placeholder="optional">
+          <label>Voice</label><select id="voice"></select>
+          <details id="voiceAdd"><summary>Add your own voice…</summary>
+            <div class="hint">Record or upload 8–15 s of one person speaking clearly (English). The clone copies the delivery too, so speak with the energy and emotion you want the agent to have. It becomes a ★ voice in the list above.</div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:6px">
+              <button id="vRec" type="button">Record</button>
+              <label class="file">Upload audio…<input id="vFile" type="file" accept="audio/*,video/*"></label>
+              <span id="vInfo" class="hint" style="margin:0"></span>
+            </div>
+            <input id="vName" type="text" placeholder="Voice name" maxlength="24" style="margin-top:6px">
+            <label class="chk"><input id="vOk" type="checkbox"> This is my voice, or I have permission to use it</label>
+            <div style="display:flex; gap:8px; margin-top:6px">
+              <button id="vCreate" type="button" disabled>Create voice</button>
+              <button id="vDel" type="button" style="display:none">Remove selected voice</button>
+            </div>
+          </details>
+          <label>Character</label>
+          <select id="char"></select>
+          <label>Background</label><select id="bg"></select>
+          <label>Or your own photo</label>
+          <div style="display:flex; gap:10px; align-items:center">
+            <img id="thumb" class="thumb" alt="current avatar">
+            <div><label class="file">Upload portrait…<input id="imgFile" type="file" accept="image/*"></label>
+              <label class="chk"><input id="faceCrop" type="checkbox" checked> Auto face crop</label>
+              <div class="hint">Head and shoulders, facing the camera. Auto face crop frames it like the built-in characters; off uses the whole photo.</div></div>
+          </div>
+        </div>
+        <label class="chk"><input id="bargein" type="checkbox" checked> Let me interrupt the agent</label>
+        <label class="chk"><input id="proactive" type="checkbox" checked> Proactive agent (greets, follows up when I'm quiet)</label>
+        <details><summary>Personality prompt</summary><textarea id="system"></textarea></details>
+      </div>
+      <div class="card">
+        <h2>Latency (last reply)</h2>
+        <dl>
+          <dt>End of your speech → reply ready</dt><dd id="sReady">–</dd>
+          <dt>Speech-to-text</dt><dd id="sStt">–</dd>
+          <dt>LLM first token</dt><dd id="sLlm">–</dd>
+          <dt>Text-to-speech (1st sentence)</dt><dd id="sTts">–</dd>
+          <dt>Avatar GPU / chunk (budget 960 ms)</dt><dd id="sGen">–</dd>
+          <dt>Brain</dt><dd id="sBrain">–</dd>
+          <dt>Agent sees (camera)</dt><dd id="sSees">camera off</dd>
+          <dt>Memory</dt><dd><span id="sMem">–</span> <button id="memClear" type="button">Forget everything</button></dd>
+        </dl>
+      </div>
+    </div>
+  </div>
+</main>
+<script>
+const SR = 16000, SEND_MS = 32;
+const $ = id => document.getElementById(id);
+const cv = $('cv'), g = cv.getContext('2d');
+let ws, ctx, micStream, micNode, srcNode, running = false, muted = false, status = {};
+let nextPlay = 0, frameQ = [], sources = [], aiBubble = null;
+
+function msg(t, err) { $('msg').textContent = t || ''; $('msg').className = err ? 'err' : ''; }
+function badge(state) { const b = $('badge'); b.textContent = state; b.className = 'badge ' + state; }
+function bubble(cls, text, meta) {
+  const d = document.createElement('div'); d.className = 'msg ' + cls;
+  const t = document.createElement('span'); t.className = 'txt'; t.textContent = text; d.appendChild(t);
+  if (meta) { const m = document.createElement('span'); m.className = 'meta'; m.textContent = meta; d.appendChild(m); }
+  $('chat').appendChild(d); $('chat').scrollTop = 1e9; return d;
+}
+function config() {
+  return { brain: $('brain').value, url: $('url').value.trim(), model: $('model').value.trim(), key: $('key').value,
+           voice: $('voice').value, system: $('system').value, bargein: $('bargein').checked, proactive: $('proactive').checked };
+}
+function pushConfig() { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'config', config: config() })); }
+['brain','url','model','key','voice','system','bargein','proactive'].forEach(id => $(id).addEventListener('change', () => {
+  document.querySelectorAll('.remote').forEach(e => e.classList.toggle('on', $('brain').value === 'remote'));
+  $('sBrain').textContent = $('brain').value === 'remote' ? ($('model').value || 'remote') : status.local_llm;
+  pushConfig();
+}));
+
+async function showAvatar() {
+  const r = await fetch('/api/avatar'); if (!r.ok) return;
+  const blob = await r.blob(); $('thumb').src = URL.createObjectURL(blob);
+  if (!running) { const bmp = await createImageBitmap(blob); fit(bmp); g.drawImage(bmp, 0, 0, cv.width, cv.height); }
+}
+async function loadStatus() {
+  status = await (await fetch('/api/status')).json();
+  loadMem();
+  if (!$('voice').options.length) {
+    fillVoices(status.voices, status.default_voice); $('system').value = status.system; $('sBrain').textContent = status.local_llm;
+  }
+  if (status.ready) { $('startBtn').disabled = running; msg(''); showAvatar(); }
+  else { msg('Warming up the GPU models (first start compiles kernels)…'); setTimeout(loadStatus, 2000); }
+}
+
+function connect() {
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => badge('ready');
+  ws.onclose = () => { badge('disconnected'); stop(false); setTimeout(connect, 2000); };
+  ws.onmessage = ev => {
+    if (typeof ev.data !== 'string') return onChunk(ev.data);
+    const m = JSON.parse(ev.data);
+    switch (m.type) {
+      case 'hello': if (m.ready) loadStatus(); break;
+      case 'busy': msg('Someone else is talking to the agent right now. Try again in a moment.', true); stop(false); break;
+      case 'error': msg(m.message, true); break;
+      case 'started': msg(''); break;
+      case 'state': badge(m.state); break;
+      case 'user': bubble('you', m.text, m.stt_ms ? `transcribed in ${m.stt_ms} ms` : 'typed'); aiBubble = null; break;
+      case 'tool': { const d = document.createElement('div'); d.className = 'msg sys'; d.textContent = ({web_search:'searched: ', remember:'remembered: ', forget:'forgot: '}[m.name] || m.name + ': ') + m.query; if (m.name !== 'web_search') loadMem(); $('chat').appendChild(d); $('chat').scrollTop = 1e9; break; }
+      case 'agent_sentence': { if (!aiBubble) aiBubble = bubble('ai', ''); const t = aiBubble.querySelector('.txt'); t.textContent += (t.textContent ? ' ' : '') + m.text; $('chat').scrollTop = 1e9; break; }
+      case 'agent_done': aiBubble = null; break;
+      case 'sight': $('sSees').textContent = m.text + ` (${m.ms} ms)`; break;
+      case 'interrupted': flushPlayback(); if (aiBubble) { aiBubble.querySelector('.txt').textContent += ' —'; aiBubble = null; } break;
+      case 'latency':
+        $('sReady').textContent = m.ready_ms + ' ms'; $('sStt').textContent = m.stt_ms + ' ms';
+        $('sLlm').textContent = m.llm_first_ms + ' ms'; $('sTts').textContent = m.tts_ms + ' ms'; break;
+    }
+  };
+}
+
+function ensureCtx() {
+  if (!ctx) ctx = new AudioContext({ latencyHint: 'interactive' });
+  if (ctx.state === 'suspended') ctx.resume();
+  return ctx;
+}
+
+// mic capture: AudioWorklet -> 16 kHz int16 -> WebSocket (server does VAD on the GPU)
+const workletSrc = `
+class Down extends AudioWorkletProcessor {
+  constructor() { super(); this.ratio = sampleRate / ${SR}; this.acc = 0; this.n = 0; this.pos = 0;
+    this.buf = new Int16Array(${SR * SEND_MS / 1000}); this.k = 0; }
+  process(inputs) {
+    const ch = inputs[0][0]; if (!ch) return true;
+    for (let i = 0; i < ch.length; i++) {
+      this.acc += ch[i]; this.n++; this.pos += 1;
+      if (this.pos >= this.ratio) { this.pos -= this.ratio;
+        const v = Math.max(-1, Math.min(1, this.acc / this.n)); this.acc = 0; this.n = 0;
+        this.buf[this.k++] = v * 32767;
+        if (this.k === this.buf.length) { this.port.postMessage(this.buf.slice(0)); this.k = 0; } }
+    }
+    return true;
+  }
+}
+registerProcessor('down16k', Down);`;
+
+async function start() {
+  if (!window.isSecureContext) { msg('The microphone needs HTTPS — open this page via https://', true); return; }
+  try {
+    const c = ensureCtx();
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    await c.audioWorklet.addModule(URL.createObjectURL(new Blob([workletSrc], { type: 'application/javascript' })));
+    srcNode = c.createMediaStreamSource(micStream);
+    micNode = new AudioWorkletNode(c, 'down16k');
+    micNode.port.onmessage = e => {
+      if (!running || ws.readyState !== 1) return;
+      let s = 0; const d = e.data; for (let i = 0; i < d.length; i += 8) s = Math.max(s, Math.abs(d[i]));
+      $('level').style.width = (muted ? 0 : Math.min(100, s / 200)) + '%';
+      ws.send(muted ? new Int16Array(d.length).buffer : d.buffer);
+    };
+    srcNode.connect(micNode);
+  } catch (e) { msg('Microphone unavailable: ' + e.message, true); return; }
+  running = true; nextPlay = 0; frameQ = [];
+  ws.send(JSON.stringify({ type: 'start', config: config() }));
+  sendStill();
+  $('startBtn').disabled = true; $('stopBtn').disabled = false; $('muteBtn').disabled = false;
+  bubble('sys', 'Conversation started — just talk.');
+}
+
+// camera: a still every ~1.5 s goes to the server, where a GPU vision model describes it for the agent
+let camStream = null, camTimer = null;
+const camCanvas = document.createElement('canvas');
+async function camOn() {
+  if (!window.isSecureContext) { msg('The camera needs HTTPS — open this page via https://', true); return; }
+  try { camStream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' } }); }
+  catch (e) { msg('Camera unavailable: ' + e.message, true); return; }
+  $('self').srcObject = camStream; $('self').classList.add('on'); $('camBtn').textContent = 'Camera off';
+  $('sSees').textContent = status.vision === 'direct' ? 'live frame goes to the brain with every turn' : (running ? 'looking…' : 'starts with the conversation');
+  camTimer = setInterval(sendStill, 1000); sendStill();
+}
+function camOff() {
+  if (camStream) camStream.getTracks().forEach(t => t.stop());
+  camStream = null; clearInterval(camTimer); camTimer = null;
+  $('self').classList.remove('on'); $('self').srcObject = null; $('camBtn').textContent = 'Camera on';
+  $('sSees').textContent = 'camera off';
+  if (running && ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'camera', jpg: null }));
+}
+function sendStill() {
+  const v = $('self');
+  if (!running || !ws || ws.readyState !== 1 || !v.videoWidth) return;
+  const w = 448, h = Math.round(w * v.videoHeight / v.videoWidth);
+  camCanvas.width = w; camCanvas.height = h;
+  camCanvas.getContext('2d').drawImage(v, 0, 0, w, h);
+  const jpg = camCanvas.toDataURL('image/jpeg', 0.75).split(',')[1];
+  ws.send(JSON.stringify({ type: 'camera', jpg }));
+}
+$('camBtn').onclick = () => camStream ? camOff() : camOn();
+
+function stop(tell) {
+  if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+  if (srcNode) { srcNode.disconnect(); srcNode = null; }
+  if (micNode) { micNode.port.onmessage = null; micNode.disconnect(); micNode = null; }
+  if (tell && ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'stop' }));
+  if (running) bubble('sys', 'Conversation ended.');
+  running = false; flushPlayback(); $('level').style.width = '0';
+  $('startBtn').disabled = !(ws && ws.readyState === 1 && status.ready); $('stopBtn').disabled = true; $('muteBtn').disabled = true;
+}
+
+let muteUntil = 0;
+function flushPlayback() {  // drop scheduled audio/frames (barge-in) so the agent stops talking right away
+  const now = ctx ? ctx.currentTime : 0;
+  const FADE = 0.06;          // fade what is playing instead of cutting it mid-word (a hard cut clicks)
+  muteUntil = now + 0.5;      // speech rendered before the interrupt may still be in flight: keep it silent
+  sources = sources.filter(s => {
+    if (s.t0 > now + 0.02) { try { s.src.stop(); } catch (e) {} return false; }
+    if (s.t1 > now + FADE && s.gain) {
+      try { s.gain.gain.cancelScheduledValues(now); s.gain.gain.setValueAtTime(s.gain.gain.value, now);
+            s.gain.gain.linearRampToValueAtTime(0, now + FADE); s.src.stop(now + FADE + 0.01); } catch (e) {}
+      s.t1 = now + FADE;
+    }
+    return s.t1 > now;
+  });
+  frameQ = frameQ.filter(f => f.t <= now + 0.1);
+  nextPlay = Math.min(nextPlay, now + 0.1);
+}
+
+// playback: chunk = audio slice + 24 frames, frames clocked to the audio
+async function onChunk(buf) {
+  if (!running) return;
+  const dv = new DataView(buf);
+  if (new TextDecoder().decode(new Uint8Array(buf, 0, 4)) !== 'FHv1') return;
+  const hlen = dv.getUint32(4, true);
+  const h = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 8, hlen)));
+  let off = 8 + hlen;
+  const pcm = new Int16Array(buf.slice(off, off + h.audio_bytes)); off += h.audio_bytes;
+  const bmps = await Promise.all(h.sizes.map(n => { const b = new Blob([new Uint8Array(buf, off, n)], { type: 'image/jpeg' }); off += n; return createImageBitmap(b); }));
+  const c = ensureCtx();
+  if (h.cut) {   // a reply starts: drop the idle video still queued so the agent answers right away
+    const t = c.currentTime + 0.03;
+    sources = sources.filter(x => { if (x.t0 > t) { try { x.src.stop(); } catch (e) {} return false; } return true; });
+    frameQ = frameQ.filter(f => { if (f.t > t) { f.b.close(); return false; } return true; });
+    nextPlay = Math.min(nextPlay, c.currentTime + 0.06);
+  }
+  if (nextPlay < c.currentTime + 0.04) nextPlay = c.currentTime + 0.08;
+  const ab = c.createBuffer(1, pcm.length, h.sr); const ch = ab.getChannelData(0);
+  if (!(h.speech && c.currentTime < muteUntil)) for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
+  const src = c.createBufferSource(); src.buffer = ab;
+  const gain = c.createGain(); src.connect(gain); gain.connect(c.destination); src.start(nextPlay);
+  const dur = pcm.length / h.sr;
+  sources.push({ src, gain, t0: nextPlay, t1: nextPlay + dur });
+  const idx = h.idx || bmps.map((_, i) => i);
+  bmps.forEach((b, i) => frameQ.push({ t: nextPlay + idx[i] / h.fps, b }));
+  nextPlay += dur;
+  $('sGen').textContent = h.gen_ms + ' ms'; $('sGen').style.color = h.gen_ms > 960 ? 'var(--warn)' : '';
+}
+
+// canvas + stage follow the avatar's real frame size (no stretching)
+function fit(b) {
+  if (cv.width === b.width && cv.height === b.height) return;
+  cv.width = b.width; cv.height = b.height;
+  cv.parentElement.style.aspectRatio = b.width + '/' + b.height;
+}
+
+// frames arrive sparse (as many per 200 ms chunk as the GPU can render); crossfade between consecutive
+// rendered frames on the audio clock so motion stays smooth at display rate instead of stepping
+let cur = null;
+function draw() {
+  if (ctx) {
+    const now = ctx.currentTime;
+    while (frameQ.length && frameQ[0].t <= now) { if (cur) cur.b.close(); cur = frameQ.shift(); }
+    if (cur) {
+      fit(cur.b);
+      g.globalAlpha = 1; g.drawImage(cur.b, 0, 0, cv.width, cv.height);
+      const nx = frameQ[0];
+      if (nx && nx.t - cur.t < 0.3) {
+        const a = Math.min(1, Math.max(0, (now - cur.t) / (nx.t - cur.t)));
+        if (a > 0.02) { g.globalAlpha = a; g.drawImage(nx.b, 0, 0, cv.width, cv.height); g.globalAlpha = 1; }
+      }
+    }
+  }
+  requestAnimationFrame(draw);
+}
+
+$('startBtn').onclick = start;
+$('stopBtn').onclick = () => stop(true);
+$('muteBtn').onclick = () => { muted = !muted; $('muteBtn').textContent = muted ? 'Unmute mic' : 'Mute mic'; };
+$('sayForm').onsubmit = e => {
+  e.preventDefault(); const t = $('sayText').value.trim(); if (!t || !running) return;
+  ws.send(JSON.stringify({ type: 'text', text: t })); aiBubble = null; $('sayText').value = '';
+};
+$('imgFile').onchange = async e => {
+  const f = e.target.files[0]; e.target.value = ''; if (!f) return;
+  msg('Loading avatar…');
+  const fd = new FormData(); fd.append('image', f); fd.append('face_crop', $('faceCrop').checked);
+  const r = await fetch('/api/avatar', { method: 'POST', body: fd });
+  if (!r.ok) { msg('Photo not usable: ' + ((await r.json().catch(() => ({}))).error || r.status), true); return; }
+  const note = r.headers.get('X-Avatar-Note');
+  msg(note ? 'Photo loaded. Tip: ' + note : 'Photo loaded.'); loadPresets(); frameQ = frameQ.filter(f => f.t <= (ctx ? ctx.currentTime : 0)); showAvatar();
+};
+let presets = null;
+async function loadPresets() {
+  const p = await (await fetch('/api/presets')).json();
+  if (!p.characters.length) { setTimeout(loadPresets, 3000); return; }
+  presets = p;
+  $('bg').innerHTML = p.backgrounds.map(b => `<option value="${b}">${b === 'original' ? 'original photo' : b.replace(/_/g, ' ')}</option>`).join('');
+  $('bg').value = p.background; drawChars();
+}
+function drawChars() {
+  $('char').innerHTML = presets.characters.map(c => `<option value="${c}">${c === 'photo' ? 'Your photo' : c[0].toUpperCase() + c.slice(1)}</option>`).join('');
+  $('char').value = presets.character;
+}
+async function pickPreset(c, bg) {
+  msg('Loading ' + c + '…');
+  const r = await fetch('/api/preset', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                         body: JSON.stringify({ character: c, background: bg }) });
+  if (!r.ok) { msg('Avatar failed: ' + ((await r.json().catch(() => ({}))).error || r.status), true); return; }
+  await loadPresets();   // the server may adjust the background (e.g. "original photo" is only for your photo)
+  msg((c === 'photo' ? 'Your photo' : c) + ' is ready.'); frameQ = frameQ.filter(f => f.t <= (ctx ? ctx.currentTime : 0)); showAvatar();
+}
+$('bg').onchange = () => pickPreset(presets.character, $('bg').value);
+$('char').onchange = () => pickPreset($('char').value, presets.background);
+loadStatus(); connect(); loadPresets(); requestAnimationFrame(draw);
+
+// ---- custom voices ----
+function fillVoices(list, pick) {
+  $('voice').innerHTML = list.map(v => `<option value="${v}">${v.startsWith('my_') ? '★ ' + v.slice(3).replace(/_/g, ' ') : v}</option>`).join('');
+  $('voice').value = list.includes(pick) ? pick : (status && status.default_voice);
+  $('vDel').style.display = $('voice').value.startsWith('my_') ? '' : 'none';
+}
+$('voice').addEventListener('change', () => { $('vDel').style.display = $('voice').value.startsWith('my_') ? '' : 'none'; });
+let vClip = null, vRec = null;
+async function toMono24k(blob) {   // any format the browser can play -> mono float32 @ 24 kHz
+  const ac = new AudioContext(); const buf = await ac.decodeAudioData(await blob.arrayBuffer()); ac.close();
+  const n = Math.ceil(Math.min(buf.duration, 30) * 24000);
+  const off = new OfflineAudioContext(1, n, 24000); const src = off.createBufferSource();
+  src.buffer = buf; src.connect(off.destination); src.start();
+  return (await off.startRendering()).getChannelData(0);
+}
+function vReady() { $('vCreate').disabled = !(vClip && $('vName').value.trim() && $('vOk').checked); }
+['vName', 'vOk'].forEach(id => $(id).addEventListener('input', vReady));
+$('vOk').addEventListener('change', vReady);
+async function vTake(blob) {
+  try { vClip = await toMono24k(blob); } catch (e) { vClip = null; $('vInfo').textContent = 'Could not read that audio.'; vReady(); return; }
+  const sec = vClip.length / 24000;
+  $('vInfo').textContent = sec < 5 ? `${sec.toFixed(1)} s: too short, need 5 s+` : `${sec.toFixed(1)} s ready`;
+  if (sec < 5) vClip = null; vReady();
+}
+$('vFile').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) vTake(f); };
+$('vRec').onclick = async () => {
+  if (vRec) { vRec.stop(); return; }
+  const st = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 } })   // raw voice: filters flatten timbre;
+  const chunks = []; vRec = new MediaRecorder(st); const t0 = Date.now();
+  const tick = setInterval(() => { const s = (Date.now() - t0) / 1000; $('vInfo').textContent = `recording ${s.toFixed(0)} s…`; if (s >= 30) vRec.stop(); }, 250);
+  vRec.ondataavailable = e => chunks.push(e.data);
+  vRec.onstop = () => { clearInterval(tick); st.getTracks().forEach(t => t.stop()); vRec = null; $('vRec').textContent = 'Record'; vTake(new Blob(chunks, { type: chunks[0] && chunks[0].type })); };
+  vRec.start(); $('vRec').textContent = 'Stop';
+};
+$('vCreate').onclick = async () => {
+  $('vCreate').disabled = true; $('vInfo').textContent = 'Creating voice…';
+  const r = await fetch(`/api/voice?sr=24000&name=${encodeURIComponent($('vName').value.trim())}`, { method: 'POST', body: vClip.buffer });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) { $('vInfo').textContent = d.error || 'Failed.'; vReady(); return; }
+  const st = await (await fetch('/api/status')).json(); fillVoices(st.voices, d.voice);
+  $('voice').dispatchEvent(new Event('change'));
+  $('vInfo').textContent = 'Voice created and selected.'; vClip = null; $('vName').value = ''; vReady();
+};
+$('vDel').onclick = async () => {
+  const v = $('voice').value; if (!v.startsWith('my_') || !confirm('Remove this voice?')) return;
+  await fetch('/api/voice/' + encodeURIComponent(v), { method: 'DELETE' });
+  const st = await (await fetch('/api/status')).json(); fillVoices(st.voices, st.default_voice);
+  $('voice').dispatchEvent(new Event('change'));
+};
+
+async function loadMem() {
+  const m = await (await fetch('/api/memory')).json();
+  $('sMem').textContent = m.facts.length + ' fact' + (m.facts.length === 1 ? '' : 's');
+  $('sMem').title = m.facts.map(f => '• ' + f.fact).join('\n');
+}
+$('memClear').onclick = async () => { if (confirm('Erase everything the agent remembers?')) { await fetch('/api/memory', {method: 'DELETE'}); loadMem(); } };
+</script>
+</body>
+</html>

@@ -1,0 +1,327 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index eeb6d07..5843b1b 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3153,6 +3153,14 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+ }
+ 
+ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
++    // a graph built with ggml_build_forward_select() computes only some of its nodes: key on the first one that runs,
++    // so its alternatives (e.g. a TTS code predictor and its codec in one graph) get separate CUDA graphs instead of
++    // evicting each other on every call
++    for (int i = 0; i < cgraph->n_nodes; i++) {
++        if (cgraph->nodes[i]->flags & GGML_TENSOR_FLAG_COMPUTE) {
++            return cgraph->nodes[i];
++        }
++    }
+     return cgraph->nodes[0];
+ }
+ 
+diff --git a/tools/mtmd/models/models.h b/tools/mtmd/models/models.h
+index adc1c09..43a3a8d 100644
+--- a/tools/mtmd/models/models.h
++++ b/tools/mtmd/models/models.h
+@@ -502,6 +502,10 @@ struct mtmd_graph_qwen3tts_gen : mtmd_graph {
+         int   top_k;
+         float top_p;
+ 
++        // built once per graph, viewed per step (strix: fewer kernels per frame)
++        mutable ggml_tensor * row_idx  = nullptr;  // i32 0..n-1, positions and cache rows
++        mutable ggml_tensor * mask_all = nullptr;  // [n_kv_pad, n_kv_pad] causal keep-mask (0 / -inf)
++
+         ggml_tensor * cache_set(ggml_tensor * cache, int row_idx, ggml_tensor * value) const;
+         ggml_tensor * do_sampling(ggml_tensor * logits, ggml_tensor * inp_rand) const;
+ 
+diff --git a/tools/mtmd/models/qwen3tts-gen.cpp b/tools/mtmd/models/qwen3tts-gen.cpp
+index 8cee944..3fac48b 100644
+--- a/tools/mtmd/models/qwen3tts-gen.cpp
++++ b/tools/mtmd/models/qwen3tts-gen.cpp
+@@ -1,11 +1,19 @@
+ #include "models.h"
+ 
++#include <cstdlib>
+ #include <string>
+ 
+ // on-device sampling: top-k, top-p, then a random draw
+ ggml_tensor * mtmd_graph_qwen3tts_gen::code_gen::do_sampling(ggml_tensor * logits, ggml_tensor * inp_rand) const {
+     logits = ggml_reshape_1d(ctx0, logits, ggml_nelements(logits));
+     const int64_t n_vocab = logits->ne[0];
++    if (model.proj_type == PROJECTOR_TYPE_QWEN3TTS_GEN) {
++        // the reference samples the code predictor at temperature 0.9 (subtalker_temperature)
++        static const float temp = [] { const char * e = getenv("QWEN3TTS_CP_TEMP"); float t = e ? (float) atof(e) : 0.9f; return t > 0.05f ? t : 0.9f; }();
++        if (temp != 1.0f) {
++            logits = ggml_scale(ctx0, logits, 1.0f / temp);
++        }
++    }
+ 
+     // sort a's rows by idx
+     auto sort_by = [this](ggml_tensor * a, ggml_tensor * idx) {
+@@ -73,6 +81,15 @@ ggml_tensor * mtmd_graph_qwen3tts_gen::code_gen::cache_set(ggml_tensor * cache,
+     const int64_t n_cache = cache->ne[1];
+     GGML_ASSERT(row_idx >= 0 && row_idx < n_cache);
+ 
++    static const bool orig = getenv("QWEN3TTS_ORIG_GRAPH") != nullptr;
++    if (!orig && cache->type == GGML_TYPE_F32 && value->type == GGML_TYPE_F32) {
++        // one in-place kernel instead of concat + index building + gather
++        ggml_tensor * idx = const_i32(cache, (float) row_idx);
++        ggml_tensor * out = ggml_set_rows(ctx0, cache, ggml_reshape_2d(ctx0, value, n_embd, 1), idx);
++        cb(out, "cache_set_out", -1);
++        return out;
++    }
++
+     // append value as the last row, then gather it back into place
+     ggml_tensor * value_2d  = ggml_reshape_2d(ctx0, value, n_embd, 1);
+     ggml_tensor * cache_ext = ggml_concat(ctx0, cache, value_2d, 1); // [n_embd, n_cache + 1]
+@@ -96,6 +113,14 @@ ggml_tensor * mtmd_graph_qwen3tts_gen::code_gen::cache_set(ggml_tensor * cache,
+ 
+ // builds a const i32 with no host upload: view a tensor, zero it via scale, add value, cast to i32
+ ggml_tensor * mtmd_graph_qwen3tts_gen::code_gen::const_i32(ggml_tensor * anchor, float value) const {
++    static constexpr int n_idx = 256;
++    static const bool orig = getenv("QWEN3TTS_ORIG_GRAPH") != nullptr;
++    if (!orig && value >= 0.0f && value < (float) n_idx && value == (float) (int) value) {
++        if (!row_idx) {
++            row_idx = ggml_cast(ctx0, ggml_arange(ctx0, 0.0f, (float) n_idx, 1.0f), GGML_TYPE_I32);
++        }
++        return ggml_view_1d(ctx0, row_idx, 1, (size_t) value * row_idx->nb[0]);
++    }
+     ggml_tensor * v = ggml_view_1d(ctx0, anchor, 1, 0);
+     if (v->type != GGML_TYPE_F32) {
+         v = ggml_cast(ctx0, v, GGML_TYPE_F32);
+@@ -105,15 +130,23 @@ ggml_tensor * mtmd_graph_qwen3tts_gen::code_gen::const_i32(ggml_tensor * anchor,
+ 
+ // causal keep-mask row for a query at position pos, window size n_kv_pad
+ ggml_tensor * mtmd_graph_qwen3tts_gen::code_gen::causal_mask_row(int64_t n_kv_pad, int pos) const {
+-    ggml_tensor * ones = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_kv_pad, n_kv_pad), 1.0f);
+-    ggml_tensor * keep = ggml_tri(ctx0, ones, GGML_TRI_TYPE_LOWER_DIAG);
+-    ggml_tensor * row  = ggml_view_1d(ctx0, keep, n_kv_pad, (size_t) pos * keep->nb[1]);
+-    ggml_tensor * mask = ggml_log(ctx0, row); // 0 = keep, -inf = masked
+-    mask = ggml_reshape_4d(ctx0, mask, n_kv_pad, 1, 1, 1);
+-    if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) {
+-        mask = ggml_cast(ctx0, mask, GGML_TYPE_F16);
++    static const bool orig = getenv("QWEN3TTS_ORIG_GRAPH") != nullptr;
++    if (orig) {
++        ggml_tensor * ones = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_kv_pad, n_kv_pad), 1.0f);
++        ggml_tensor * keep = ggml_tri(ctx0, ones, GGML_TRI_TYPE_LOWER_DIAG);
++        ggml_tensor * mask = ggml_log(ctx0, ggml_view_1d(ctx0, keep, n_kv_pad, (size_t) pos * keep->nb[1]));
++        mask = ggml_reshape_4d(ctx0, mask, n_kv_pad, 1, 1, 1);
++        return flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED ? ggml_cast(ctx0, mask, GGML_TYPE_F16) : mask;
++    }
++    if (!mask_all || mask_all->ne[0] != n_kv_pad) {
++        ggml_tensor * ones = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_kv_pad, n_kv_pad), 1.0f);
++        mask_all = ggml_log(ctx0, ggml_tri(ctx0, ones, GGML_TRI_TYPE_LOWER_DIAG)); // 0 = keep, -inf = masked
++        if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) {
++            mask_all = ggml_cast(ctx0, mask_all, GGML_TYPE_F16);
++        }
+     }
+-    return mask;
++    ggml_tensor * row = ggml_view_1d(ctx0, mask_all, n_kv_pad, (size_t) pos * mask_all->nb[1]);
++    return ggml_reshape_4d(ctx0, row, n_kv_pad, 1, 1, 1);
+ }
+ 
+ // talker hidden size -> predictor hidden size (small_to_mtp_projection)
+@@ -819,7 +852,9 @@ ggml_cgraph * mtmd_graph_qwen3tts_gen::build() {
+     cb(out_embd, "gen_audio_out", -1);
+ 
+     // ---- MTMD_SUBCTX_GEN_PROCESS_GEN_WAV: 16 RVQ codes -> raw PCM ----
+-    const int n_frames = hparams.wav_tfm_swa; // frames per batch, == the attention window
++    // frames in this batch: the GEN_WAV batch width (1..window), the state then advances by exactly that many frames,
++    // so a stream can decode small batches with no padding (the reserve batch is wider: a full window)
++    const int n_frames = (img.nx() >= 1 && img.nx() <= hparams.wav_tfm_swa) ? img.nx() : hparams.wav_tfm_swa;
+ 
+     ggml_tensor * inp_codes = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_frames, n_codes);
+     ggml_set_name(inp_codes, "inp_codes");
+diff --git a/tools/mtmd/mtmd-helper-gen.cpp b/tools/mtmd/mtmd-helper-gen.cpp
+index 34011ee..e5009cd 100644
+--- a/tools/mtmd/mtmd-helper-gen.cpp
++++ b/tools/mtmd/mtmd-helper-gen.cpp
+@@ -8,6 +8,7 @@
+ #include <algorithm>
+ #include <cctype>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <functional>
+ #include <memory>
+@@ -348,6 +349,11 @@ public:
+             }
+             next_window_frames = window_frames - std::min(n_ref_frames, window_frames - 1);
+         }
++        if (stream) {
++            // the codec carries its state (KV + conv tails) between calls and decodes exactly the frames it gets:
++            // stream small chunks
++            next_window_frames = first_frames;
++        }
+ 
+         // the prompt above holds the whole text stream up to tts_eos, so every generated
+         // frame adds tts_pad on top of the codes embedding
+@@ -405,16 +411,21 @@ public:
+         inp.top_k = top_k;
+         inp.top_p = top_p;
+         mtmd_gen_out out{};
++        const int64_t t_a = prof ? ggml_time_us() : 0;
+         if (mtmd_gen_audio_process(mctx, gen_state.get(), &inp, &out) != 0) {
+             LOG_ERR("mtmd_helper_gen_audio: gen_code process failed\n");
+             return 1;
+         }
++        if (prof) { t_code += ggml_time_us() - t_a; n_prof++; }
+ 
+         codes_buf.insert(codes_buf.end(), out.codes, out.codes + out.n_codes);
++        if (out.n_codes > 0) n_frame_codes = (size_t) out.n_codes;
+         if (out.n_codes > 0 && codes_buf.size() / out.n_codes >= next_window_frames) {
++            const int64_t t_w = prof ? ggml_time_us() : 0;
+             if (!flush_gen_wav()) {
+                 return 1;
+             }
++            if (prof) { t_wav += ggml_time_us() - t_w; n_wav++; }
+         }
+ 
+         std::vector<float> fb(out.embd, out.embd + n_embd);
+@@ -427,10 +438,12 @@ public:
+         batch_embd.logits[0] = 1;
+         pos++;
+ 
++        const int64_t t_d = prof ? ggml_time_us() : 0;
+         if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch_embd.render(lctx, 0, 1)) != 0) {
+             LOG_ERR("mtmd_helper_gen_audio: decode failed\n");
+             return 1;
+         }
++        if (prof) { t_talk += ggml_time_us() - t_d; }
+ 
+         const float * he = llama_get_embeddings_ith(lctx, -1);
+         h_state_buf.assign(he, he + n_embd);
+@@ -491,7 +504,13 @@ public:
+     }
+ 
+     int32_t flush() override {
+-        return flush_gen_wav() ? 0 : 1;
++        const bool ok = flush_gen_wav();
++        if (prof && n_prof > 0) {
++            LOG_WRN("qwen3tts profile: %d frames, per frame: code predictor %.1f ms, talker %.1f ms; codec %.1f ms x %d calls\n",
++                    n_prof, t_code / 1e3 / n_prof, t_talk / 1e3 / n_prof, n_wav ? t_wav / 1e3 / n_wav : 0.0, n_wav);
++        }
++        t_code = t_talk = t_wav = 0; n_prof = n_wav = 0;
++        return ok ? 0 : 1;
+     }
+ 
+ private:
+@@ -536,6 +555,9 @@ private:
+         if (codes_buf.empty()) {
+             return true;
+         }
++        if (const char * dump = getenv("QWEN3TTS_DUMP_CODES")) {   // debug: raw int32 codes, frame-major
++            if (FILE * f = fopen(dump, "ab")) { fwrite(codes_buf.data(), sizeof(int32_t), codes_buf.size(), f); fclose(f); }
++        }
+         mtmd_gen_inp inp = mtmd_gen_inp_default(mctx);
+         inp.type       = MTMD_GEN_PROCESS_TYPE_GEN_WAV;
+         inp.codes      = codes_buf.data();
+@@ -547,7 +569,7 @@ private:
+         }
+         audio_pcm.insert(audio_pcm.end(), out.audio, out.audio + out.n_samples);
+         codes_buf.clear();
+-        next_window_frames = window_frames;
++        next_window_frames = stream ? stream_frames : window_frames;
+         return true;
+     }
+ 
+@@ -581,6 +603,11 @@ private:
+     float    top_p = 1.0f;
+     std::vector<int32_t> codes_buf;
+     size_t next_window_frames = window_frames; // the first window leaves room for the reference codes
++    size_t first_frames = [] { const char * e = getenv("QWEN3TTS_FIRST_FRAMES"); int v = e ? atoi(e) : 3; return (size_t) (v > 0 && v < 72 ? v : 3); }();
++    size_t stream_frames = [] { const char * e = getenv("QWEN3TTS_STREAM_FRAMES"); int v = e ? atoi(e) : 6; return (size_t) (v > 0 && v < 72 ? v : 6); }();
++    bool prof = getenv("QWEN3TTS_PROFILE") != nullptr;
++    int64_t t_code = 0, t_talk = 0, t_wav = 0; int n_prof = 0, n_wav = 0;
++    size_t n_frame_codes = 0;
+     std::vector<float>   audio_pcm;
+     std::vector<float> overlay;
+     std::vector<float> h_state_buf;
+diff --git a/tools/mtmd/mtmd-subcontext.cpp b/tools/mtmd/mtmd-subcontext.cpp
+index 42e6265..0aba61d 100644
+--- a/tools/mtmd/mtmd-subcontext.cpp
++++ b/tools/mtmd/mtmd-subcontext.cpp
+@@ -1078,6 +1078,8 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
+     // the last node is the embedding tensor, code2wav has no out_embd
+     // read it before scheduling: backends may reorder the nodes of graphs with several outputs (Metal)
+     ggml_tensor * embeddings = nullptr;
++    static const bool enc_prof = getenv("QWEN3TTS_PROFILE") != nullptr;
++    const int64_t t_enc0 = enc_prof ? ggml_time_us() : 0;
+     ggml_backend_sched_reset(backends.sched.get());
+     ggml_cgraph * gf = backends.alloc_graph([&]() {
+         ggml_cgraph * g = mtmd_get_graph_builder(this, imgs, params)->build();
+@@ -2501,10 +2503,10 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
+                 if (params->gen_process == MTMD_SUBCTX_GEN_PROCESS_GEN_WAV) {
+                     GGML_ASSERT(params->codes != nullptr);
+ 
+-                    // frame-major input to group-major, rear-padded with code 0 up to one window
++                    // frame-major input to group-major; the graph is built for exactly n_frames (see qwen3tts-gen build())
+                     const int64_t n_codes  = model.gen_code_head_w->ne[2] + 1;
+-                    const int64_t n_frames_w = hparams.wav_tfm_swa;
+                     const int64_t n_frames   = (int64_t) params->codes->size() / n_codes;
++                    const int64_t n_frames_w = n_frames;
+                     GGML_ASSERT(n_frames > 0 && n_frames <= n_frames_w);
+ 
+                     // codes are used as ggml_get_rows indices, so check them against the codebook vocab
+@@ -3053,11 +3055,34 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
+ 
+     mtmd_backend_cpu_set_n_threads(backends.backend_cpu, params->n_threads);
+ 
++    const int64_t t_enc1 = enc_prof ? ggml_time_us() : 0;
+     auto status = ggml_backend_sched_graph_compute(backends.sched.get(), gf);
+     if (status != GGML_STATUS_SUCCESS) {
+         LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);
+         return false;
+     }
++    if (enc_prof) {
++        ggml_backend_sched_synchronize(backends.sched.get());
++        static int64_t a = 0, b = 0, n = 0, nodes = 0, splits = 0;
++        a += t_enc1 - t_enc0; b += ggml_time_us() - t_enc1; n++; nodes = ggml_graph_n_nodes(gf);
++        splits = ggml_backend_sched_get_n_splits(backends.sched.get());
++        if (n == 10 && getenv("QWEN3TTS_OPS")) {
++            std::map<std::string, int> ops; int tot = 0;
++            for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
++                ggml_tensor * t = ggml_graph_node(gf, i);
++                if (!(t->flags & GGML_TENSOR_FLAG_COMPUTE) || ggml_is_empty(t)) continue;
++                if (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_NONE) continue;
++                std::string k = ggml_op_desc(t); ops[k]++; tot++;
++            }
++            std::string line; for (auto & kv : ops) line += kv.first + "=" + std::to_string(kv.second) + " ";
++            LOG_WRN("encode ops (call %lld): %d kernels: %s\n", (long long) n, tot, line.c_str());
++        }
++        if (n % 50 == 0) {
++            LOG_WRN("encode profile: build+alloc+inputs %.2f ms, compute %.2f ms (avg of 50), %lld nodes, %lld splits\n",
++                    a / 1e3 / 50, b / 1e3 / 50, (long long) nodes, (long long) splits);
++            a = b = 0;
++        }
++    }
+ 
+     if (model.proj_type == PROJECTOR_TYPE_KOKORO) {
+         const auto * io = params->kokoro;
+@@ -3386,7 +3411,8 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
+         if (model.proj_type != PROJECTOR_TYPE_DRAMA3_GEN && model.proj_type != PROJECTOR_TYPE_FISH_S2_GEN && model.proj_type != PROJECTOR_TYPE_YUE2_GEN &&
+                 model.proj_type != PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN) {
+             const int64_t n_codes    = params->codes ? model.gen_code_head_w->ne[2] + 1 : 0;
+-            const int64_t n_frames_w = hparams.wav_tfm_swa;
++            const int64_t n_frames_w = model.proj_type == PROJECTOR_TYPE_QWEN3TTS_GEN && params->codes
++                                     ? (int64_t) params->codes->size() / n_codes : hparams.wav_tfm_swa; // qwen3tts: unpadded
+             const int64_t n_frames   = params->codes ? (int64_t) params->codes->size() / n_codes : n_frames_w;
+             if (n_frames < n_frames_w) {
+                 const size_t hop = out_audio.size() / n_frames_w;
+diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
+index 0be3e25..fbea186 100644
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -4630,6 +4630,14 @@ static int32_t mtmd_gen_audio_process_impl(mtmd_context * ctx, mtmd_gen_state *
+         n_frames = in_codes.size() / n_codes;
+     }
+ 
++    if (sctx->model.proj_type == PROJECTOR_TYPE_QWEN3TTS_GEN && n_frames > 0) {
++        // the graph decodes exactly n_frames (batch width), no padding: the stream state stays exact
++        mtmd_image_f32 frames;
++        frames.set_size({(int) n_frames, 1}, false, true);
++        frames.cpy_buf(std::vector<float>(n_frames, 0.0f));
++        batch.entries.clear();
++        batch.entries.push_back(std::move(frames));
++    }
+     params.codes = has_codes ? &in_codes : nullptr;
+     params.feats = has_feats ? &in_feats : nullptr;
+     if (!sctx->encode(&params)) {
