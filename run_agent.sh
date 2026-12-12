@@ -20,6 +20,10 @@ export LOCAL_LLM_NAME="${LOCAL_LLM_NAME:-$(basename "$AGENT_LLM" .gguf) (local G
 export FLEMMA_PORT=${FLEMMA_PORT:-7860}
 mkdir -p logs
 
+# The GPU idles only while at most 9 hardware queues exist machine-wide; from 10 on its queue scheduler time-slices
+# forever (100% busy, ~35 W, fans) even with nothing to run. HIP opens up to 4 per process by default; 1 caps every
+# process at its minimum (2: compute + utility) with the same TTS and avatar speed. The stack still has 5 GPU processes.
+export GPU_MAX_HW_QUEUES=${GPU_MAX_HW_QUEUES:-1}
 mm=()
 if [[ -n "$AGENT_MMPROJ" && -f "$AGENT_MMPROJ" ]]; then mm=(--mmproj "$AGENT_MMPROJ"); export AGENT_VISION_DIRECT=1
 else export AGENT_VISION_DIRECT=0; fi
