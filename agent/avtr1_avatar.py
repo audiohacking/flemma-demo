@@ -60,9 +60,10 @@ FACE_CX, FACE_CY, FACE_H = 0.50, 0.44, 0.50
 CUSTOM = "photo"                               # character id of the user's uploaded portrait
 ORIGINAL_BG = "original"
 EXTRA_DIR = os.path.join(ROOT, "agent", "characters")   # our own built-in characters (plain photos, cut out at startup)                       # background id: keep the photo's own background
-# overlap chunk N+1's motion (high-priority stream) with chunk N's rendering: 1.2x chunk throughput under TTS load,
-# frames bit-identical to sequential. 0 = sequential (motion, then frames).
-PIPELINE = os.environ.get("AVTR1_PIPELINE", "1") == "1"
+# overlap chunk N+1's motion (high-priority stream) with chunk N's rendering: 1.2x avatar throughput under TTS load,
+# frames identical. OFF by default: the avatar then keeps the GPU busy and starves the TTS (RTF 0.6 -> 0.8-1.08,
+# choppy speech in a live test). Audio comes first; 1 = opt in.
+PIPELINE = os.environ.get("AVTR1_PIPELINE", "0") == "1"
 CFG_LISTEN = float(os.environ.get("AVTR1_CFG_LISTEN", "3.0"))    # active-listening strength (AVTR-1 default 2.0)
 ODE_STEPS = int(os.environ.get("AVTR1_ODE_STEPS", "3"))       # flow-matching steps (model default 5 = 4 network calls)
 
