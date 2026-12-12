@@ -8,7 +8,7 @@
 gfx1151). No cloud, no API keys: hearing, thinking, seeing, speaking and the talking face are all generated live on the
 laptop's integrated GPU, served to any browser on the LAN.
 
-Meet **Flemma**: she's an Emma clone that talks, listens, sees and answers 100% local brain. 
+Meet **Flemma**: an Emma clone that talks, listens, sees and answers with her local brain
 
 | | Model | Runs on |
 |---|---|---|
@@ -29,9 +29,9 @@ Meet **Flemma**: she's an Emma clone that talks, listens, sees and answers 100% 
 ./run_agent.sh       # https://<lan-ip>:7860  (self-signed cert: accept it once; mic + camera need HTTPS)
 ```
 
-### Character
+### Characters
 
-Defaults: Cloned **Emma**. Add your own characters and voices in seconds.
+Defaults: Cloned **Emma**. Pick a different preset or add your own characters/voices in seconds.
 
 The point of FLEMMA is squeezing a full conversational avatar into one 120 W APU. Highlights:
 
