@@ -282,6 +282,8 @@ class Conversation:
         self.commit = {}                  # reply_id -> asyncio.Event released when the user's turn is over
         self.listen_after = 0.0
         self.last_activity = now()
+        self.user_t = now()               # last time the user spoke or typed (idle calls end, see IDLE_END_S)
+        self.on_idle_end = None           # set by the websocket handler: ends the call
         self.nudges = 0
         self.spoken = []                  # sentences of the current reply actually handed to the avatar
         self.frames = queue.Queue()
@@ -316,6 +318,7 @@ class Conversation:
         self.history.clear()
         self.listen_after = now()
         self.last_activity = now()
+        self.user_t = now()
         self.nudges = 0
         self.set_state("listening")
         asyncio.ensure_future(self._proactive_loop())
@@ -375,7 +378,7 @@ class Conversation:
                     self.loop.call_soon_threadsafe(self._prewarm)
                     self.utt = list(self.pre)
                     self.silence_frames = 0
-                    self.last_activity = now()
+                    self.last_activity = self.user_t = now()
                     self.emit(type="vad", speaking=True)
             else:
                 self.speech_frames = 0
@@ -387,7 +390,7 @@ class Conversation:
             if self.spec:                              # user kept talking: drop the speculative reply
                 self.loop.call_soon_threadsafe(self._cancel_spec)
             self.silence_frames = 0
-            self.last_activity = now()
+            self.last_activity = self.user_t = now()
         if self.silence_frames == self.SPEC_FRAMES and not self.spec:
             audio = np.concatenate(self.utt)
             if len(audio) > 0.35 * SR:
@@ -574,6 +577,9 @@ class Conversation:
         return sys_
 
     # ---------- proactivity ----------
+    # a call with nobody there (forgotten tab, person walked away) ends by itself so the GPU goes idle: seconds
+    # without the user speaking or typing, counted while the agent is just listening. 0 disables.
+    IDLE_END_S = float(os.environ.get("AGENT_IDLE_END_S", "180"))   # after the last check-in (~2 min)
     # idle initiative: seconds of quiet before each follow-up (back-off), then she waits for them
     NUDGE_WAITS = [float(x) for x in os.environ.get("AGENT_NUDGE_WAITS", "8,18,35,60").split(",")]
 
@@ -598,6 +604,11 @@ class Conversation:
     async def _proactive_loop(self):
         while self.alive:
             await asyncio.sleep(0.5)
+            if (self.IDLE_END_S > 0 and self.on_idle_end and self.state == "listening" and not self.in_speech
+                    and not self.spec and now() - self.user_t > self.IDLE_END_S):
+                print(f"call ended: nobody spoke for {self.IDLE_END_S:.0f}s", flush=True)
+                self.on_idle_end()
+                return
             if not self.cfg.get("proactive") or self.state != "listening" or self.in_speech or self.spec:
                 continue
             if self.nudges >= len(self.NUDGE_WAITS) or now() - self.last_activity < self.NUDGE_WAITS[self.nudges]:
@@ -979,6 +990,21 @@ async def ws_endpoint(ws: WebSocket):
     conv = Conversation(sid, send_json, loop)
     send_task = asyncio.create_task(sender())
     active = False
+
+    def end_call():   # the avatar stops rendering for this client: the GPU goes idle
+        nonlocal active
+        conv.reply_id += 1
+        AVATAR.interrupt()
+        AVATAR.end(sid)
+        conv.on_camera(None)
+        active = False
+        conv.set_state("idle")
+
+    def idle_end():
+        end_call()
+        conv.emit(type="ended", reason="idle")
+
+    conv.on_idle_end = idle_end
     try:
         await send_json({"type": "hello", "ready": AVATAR.ready.is_set()})
         while True:
@@ -1009,17 +1035,12 @@ async def ws_endpoint(ws: WebSocket):
                 if conv.state != "listening":
                     conv.interrupt()
                 conv.reply_id += 1
-                conv.last_activity = now()
+                conv.last_activity = conv.user_t = now()
                 asyncio.ensure_future(conv.reply(conv.reply_id, text=data["text"].strip()))
             elif kind == "interrupt" and active:
                 conv.interrupt()
             elif kind == "stop":
-                conv.reply_id += 1
-                AVATAR.interrupt()
-                AVATAR.end(sid)
-                conv.on_camera(None)
-                active = False
-                conv.set_state("idle")
+                end_call()
     except WebSocketDisconnect:
         pass
     finally:

@@ -194,7 +194,9 @@ function connect() {
       case 'busy': msg('Someone else is talking to the agent right now. Try again in a moment.', true); stop(false); break;
       case 'error': msg(m.message, true); break;
       case 'started': msg(''); break;
+      case 'ended': stop(false); msg('The call ended after a few quiet minutes, so the GPU could rest. Press Start to talk again.'); break;
       case 'state': badge(m.state); break;
+      case 'vad': lastVoice = performance.now(); break;
       case 'user': bubble('you', m.text, m.stt_ms ? `transcribed in ${m.stt_ms} ms` : 'typed'); aiBubble = null; break;
       case 'tool': { const d = document.createElement('div'); d.className = 'msg sys'; d.textContent = ({web_search:'searched: ', remember:'remembered: ', forget:'forgot: '}[m.name] || m.name + ': ') + m.query; if (m.name !== 'web_search') loadMem(); $('chat').appendChild(d); $('chat').scrollTop = 1e9; break; }
       case 'agent_sentence': { if (!aiBubble) aiBubble = bubble('ai', ''); const t = aiBubble.querySelector('.txt'); t.textContent += (t.textContent ? ' ' : '') + m.text; $('chat').scrollTop = 1e9; break; }
@@ -293,6 +295,20 @@ function stop(tell) {
   if (running) bubble('sys', 'Conversation ended.');
   running = false; flushPlayback(); $('level').style.width = '0';
   $('startBtn').disabled = !(ws && ws.readyState === 1 && status.ready); $('stopBtn').disabled = true; $('muteBtn').disabled = true;
+}
+
+// a call in a tab nobody is looking at ends by itself, so the GPU goes idle (the server also ends silent calls)
+const HIDDEN_END_MS = 60000;
+let hiddenTimer = null, lastVoice = 0;
+document.addEventListener('visibilitychange', () => {
+  clearTimeout(hiddenTimer); hiddenTimer = null;
+  if (document.hidden && running) hiddenTimer = setTimeout(endIfAway, HIDDEN_END_MS);
+});
+function endIfAway() {   // still talking with the tab in the background (voice only) is fine: wait for a quiet minute
+  if (!running || !document.hidden) return;
+  const quiet = performance.now() - lastVoice;
+  if (quiet < HIDDEN_END_MS) { hiddenTimer = setTimeout(endIfAway, HIDDEN_END_MS - quiet); return; }
+  stop(true); msg('The call ended because this tab was in the background. Press Start to talk again.');
 }
 
 let muteUntil = 0;
