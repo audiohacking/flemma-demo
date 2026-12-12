@@ -47,7 +47,10 @@ DEFAULT_BG = os.environ.get("AVTR1_BG", "minimal_office")
 LEAD_S = float(os.environ.get("AVTR1_LEAD_S", "0.45"))       # how far rendering may run ahead of playback
 OUT_W = int(os.environ.get("AVTR1_OUT_W", "960"))             # frames sent to the browser (16:9)
 JPEG_QUALITY = int(os.environ.get("AVTR1_JPEG_QUALITY", "92"))
-MAX_K = int(os.environ.get("AVTR1_MAX_FRAMES", "5"))          # rendered frames per chunk, upper bound
+MAX_K = int(os.environ.get("AVTR1_MAX_FRAMES", "5"))
+# audio first: while the reply's speech is arriving slower than it plays (TTS starved by the GPU), render at most
+# this many frames per chunk so the voice gets the GPU back; 0 disables
+STARVED_K = int(os.environ.get("AVTR1_STARVED_FRAMES", "2"))          # rendered frames per chunk, upper bound
 PROFILE = os.environ.get("AVTR1_PROFILE") == "1"                # log per-stage render timings
 # the face decoder's own resolution: 512 = the stock decoder (matches the fp32 reference). 384 (48x48 features)
 # saves ~45% decoder time but visibly ghosts the irises and smears lashes: do not use it by default.
@@ -297,6 +300,9 @@ class Avtr1Avatar:
                     if len(sp) < self.window:
                         sp = np.concatenate([sp, np.zeros(self.window - len(sp), np.float32)])
                     played = self.speech[:STEP]
+                    mid = has_speech and not self.speech_done
+                    gap = (STEP - len(played)) / SR if mid and len(played) < STEP else 0.0   # audible chop
+                    starved = mid and len(self.speech) < self.window + STEP   # TTS not keeping ahead
                     if len(played) < STEP:
                         played = np.concatenate([played, np.zeros(STEP - len(played), np.float32)])
                     self.speech = self.speech[STEP:]
@@ -320,10 +326,12 @@ class Avtr1Avatar:
                 continue
             t = now()
             meta = (sess, played, has_speech, cut, last)
+            if gap:
+                logger.info(f"AVTR-1: speech gap: TTS late, {gap * 1000:.0f} ms of silence padded mid-reply")
             if PIPELINE:
                 try:
                     motions = self._motion(sp, ls)                  # overlaps the pending chunk's frames
-                    job = self._render_async(motions, self.k, t)
+                    job = self._render_async(motions, self._k(starved), t)
                 except Exception:
                     logger.exception("AVTR-1 chunk failed; continuing")
                     time.sleep(0.05)
@@ -333,7 +341,7 @@ class Avtr1Avatar:
                 self._pending = (job, meta)
                 continue
             try:
-                frames = self._render_chunk(sp, ls, self.k)
+                frames = self._render_chunk(sp, ls, self._k(starved))
             except Exception:
                 logger.exception("AVTR-1 chunk failed; continuing")
                 time.sleep(0.05)
@@ -357,6 +365,10 @@ class Avtr1Avatar:
             logger.exception("AVTR-1 chunk failed; continuing")
             return
         self._emit(frames, (now() - job["t"]) * 1000, meta)
+
+    def _k(self, starved):
+        """Frames to render this chunk: fewer while the voice is falling behind (audio first)."""
+        return min(self.k, STARVED_K) if starved and STARVED_K > 0 else self.k
 
     def _adapt(self):
         """Pick how many of the chunk's 5 frames to render so one chunk fits in BUDGET * 200 ms."""
