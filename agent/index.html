@@ -193,6 +193,7 @@ function connect() {
       case 'hello': if (m.ready) loadStatus(); break;
       case 'busy': msg('Someone else is talking to the agent right now. Try again in a moment.', true); stop(false); break;
       case 'error': msg(m.message, true); break;
+      case 'waking': msg('Waking up the models (a few seconds)…'); break;
       case 'started': msg(''); break;
       case 'ended': stop(false); msg('The call ended after a few quiet minutes, so the GPU could rest. Press Start to talk again.'); break;
       case 'state': badge(m.state); break;

@@ -16,6 +16,8 @@ import json
 import os
 import queue
 import re
+import signal
+import subprocess
 import threading
 import time
 import uuid
@@ -773,7 +775,14 @@ class Conversation:
         self.spoken = []
         self.emit(type="agent_done")
         if text and MEMORY_ASK.search(text):     # memory changes only when they ask for it
-            asyncio.ensure_future(self._update_memory(text, said))
+            asyncio.ensure_future(self._update_memory_held(text, said))
+
+    async def _update_memory_held(self, user, assistant):
+        await GPU.acquire()
+        try:
+            await self._update_memory(user, assistant)
+        finally:
+            GPU.release()
 
     async def _update_memory(self, user, assistant):
         """Background, on its own LLM slot (keeps the conversation's prompt cache): note facts worth keeping."""
@@ -869,6 +878,67 @@ AVATAR = Avtr1Avatar()
 app = FastAPI()
 
 
+class GpuServers:
+    """The model servers (gpu_servers.sh: LLM, Whisper, Qwen3-TTS) run only while someone is in a call (or enrolling a
+    voice): started on demand (~3 s, the weights stay in RAM as page cache) and stopped AGENT_GPU_IDLE_S after the last
+    user, so with no call the GPU does nothing. AGENT_GPU_ON_DEMAND=0: run_agent.sh keeps them up all the time."""
+    ROOT = os.path.dirname(os.path.abspath(__file__))
+
+    def __init__(self):
+        self.on_demand = os.environ.get("AGENT_GPU_ON_DEMAND", "1") != "0"
+        self.idle_s = float(os.environ.get("AGENT_GPU_IDLE_S", "30"))
+        self.proc = None
+        self.users = 0
+        self.stopper = None
+        self.lock = None
+        qwen = os.path.exists(os.environ.get("QWEN_TTS_GGUF", "models/qwen3tts/qwen3-tts-0.6b-q8_0.gguf"))
+        self.probes = [LOCAL_LLM_URL.rsplit("/v1", 1)[0] + "/health", WHISPER_URL.rsplit("/", 1)[0] + "/"] + \
+            ([os.environ.get("QWEN_TTS_URL", "http://127.0.0.1:8095") + "/health"] if qwen else [])
+
+    def running(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    async def acquire(self):
+        """Count a user and return once every server answers (starting them if needed)."""
+        self.users += 1
+        if self.stopper:
+            self.stopper.cancel()
+            self.stopper = None
+        self.lock = self.lock or asyncio.Lock()
+        async with self.lock:
+            if self.on_demand and not self.running():
+                print("model servers: starting", flush=True)
+                self.proc = subprocess.Popen(
+                    [os.path.join(self.ROOT, "gpu_servers.sh")], cwd=self.ROOT, start_new_session=True,
+                    preexec_fn=lambda: __import__("ctypes").CDLL(None).prctl(1, signal.SIGTERM))  # die with us
+            t0 = now()
+            async with httpx.AsyncClient(timeout=1) as c:
+                while now() - t0 < 120:
+                    try:
+                        if all([(await c.get(u)).status_code < 500 for u in self.probes]):
+                            break
+                    except httpx.HTTPError:
+                        pass
+                    await asyncio.sleep(0.2)
+            print(f"model servers: ready in {now() - t0:.1f}s", flush=True)
+
+    def release(self):
+        self.users = max(0, self.users - 1)
+        if self.users == 0 and self.on_demand and self.stopper is None:
+            self.stopper = asyncio.ensure_future(self._stop_later())
+
+    async def _stop_later(self):
+        await asyncio.sleep(self.idle_s)
+        self.stopper = None
+        if self.users == 0 and self.running():
+            print("model servers: stopping (no call)", flush=True)
+            os.killpg(self.proc.pid, signal.SIGTERM)
+            await asyncio.to_thread(self.proc.wait)
+
+
+GPU = GpuServers()
+
+
 @app.get("/")
 def index():
     return FileResponse(os.path.join(ROOT, "agent", "index.html"))
@@ -935,9 +1005,13 @@ def preset_thumb(name: str, bg: str = ""):
 @app.post("/api/voice")
 async def add_voice(request: Request, name: str, sr: int):
     """Custom voice from a recording (decoded to mono float32 in the browser), enrolled on the TTS GPU process."""
-    async with httpx.AsyncClient(timeout=60) as c:
-        r = await c.post(TTS_URL.rsplit("/", 1)[0] + "/enroll", params={"name": name, "sr": sr},
-                         content=await request.body())
+    body = await request.body()
+    await GPU.acquire()   # Qwen3-TTS voices are enrolled with Whisper + the Qwen3-TTS server
+    try:
+        async with httpx.AsyncClient(timeout=60) as c:
+            r = await c.post(TTS_URL.rsplit("/", 1)[0] + "/enroll", params={"name": name, "sr": sr}, content=body)
+    finally:
+        GPU.release()
     return JSONResponse(r.json(), status_code=r.status_code)
 
 
@@ -991,8 +1065,10 @@ async def ws_endpoint(ws: WebSocket):
     send_task = asyncio.create_task(sender())
     active = False
 
-    def end_call():   # the avatar stops rendering for this client: the GPU goes idle
+    def end_call():   # the avatar stops rendering for this client and the model servers may go: the GPU goes idle
         nonlocal active
+        if active:
+            GPU.release()
         conv.reply_id += 1
         AVATAR.interrupt()
         AVATAR.end(sid)
@@ -1019,14 +1095,23 @@ async def ws_endpoint(ws: WebSocket):
             kind = data.get("type")
             if kind == "start":
                 conv.configure(data.get("config"))
-                if not AVATAR.ready.is_set():
-                    await send_json({"type": "error", "message": "still warming up, retry in a moment"})
-                elif AVATAR.start(sid, send_frames, conv.on_rendered):
-                    active = True
-                    conv.start()
+                if active:   # already in the call (repeated start)
                     await send_json({"type": "started"})
-                else:
+                elif not AVATAR.ready.is_set():
+                    await send_json({"type": "error", "message": "still warming up, retry in a moment"})
+                elif AVATAR.session is not None and AVATAR.session[0] != sid:
                     await send_json({"type": "busy"})
+                else:
+                    if not GPU.running() and GPU.on_demand:
+                        await send_json({"type": "waking"})
+                    await GPU.acquire()
+                    if AVATAR.start(sid, send_frames, conv.on_rendered):
+                        active = True
+                        conv.start()
+                        await send_json({"type": "started"})
+                    else:
+                        GPU.release()
+                        await send_json({"type": "busy"})
             elif kind == "camera":
                 conv.on_camera(data.get("jpg") if active else None)
             elif kind == "config":
@@ -1045,9 +1130,7 @@ async def ws_endpoint(ws: WebSocket):
         pass
     finally:
         conv.close()
-        conv.reply_id += 1
-        AVATAR.interrupt()
-        AVATAR.end(sid)
+        end_call()
         send_task.cancel()
 
 
