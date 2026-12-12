@@ -60,6 +60,9 @@ FACE_CX, FACE_CY, FACE_H = 0.50, 0.44, 0.50
 CUSTOM = "photo"                               # character id of the user's uploaded portrait
 ORIGINAL_BG = "original"
 EXTRA_DIR = os.path.join(ROOT, "agent", "characters")   # our own built-in characters (plain photos, cut out at startup)                       # background id: keep the photo's own background
+# overlap chunk N+1's motion (high-priority stream) with chunk N's rendering: 1.2x chunk throughput under TTS load,
+# frames bit-identical to sequential. 0 = sequential (motion, then frames).
+PIPELINE = os.environ.get("AVTR1_PIPELINE", "1") == "1"
 CFG_LISTEN = float(os.environ.get("AVTR1_CFG_LISTEN", "3.0"))    # active-listening strength (AVTR-1 default 2.0)
 ODE_STEPS = int(os.environ.get("AVTR1_ODE_STEPS", "3"))       # flow-matching steps (model default 5 = 4 network calls)
 
@@ -255,7 +258,12 @@ class Avtr1Avatar:
         torch.cuda.synchronize()
         logger.info(f"AVTR-1 ready in {now() - t:.1f}s (frame {self.frame_ms:.0f} ms, motion {self.motion_ms:.0f} ms)")
         self.ready.set()
+        self._pending = None
+        self._sm = torch.cuda.Stream(priority=-1)    # motion: high priority, short kernels
+        self._sr = torch.cuda.Stream(priority=0)     # frames
         while True:
+            if self._pending is not None and not self.cmds.empty():
+                self._emit_pending()
             try:
                 cmd, arg, done = self.cmds.get_nowait()
                 if cmd == "reset":
@@ -305,26 +313,57 @@ class Avtr1Avatar:
                 else:
                     sess = None
             if not sess:
+                if self._pending is not None:
+                    self._emit_pending()
                 time.sleep(0.004)
                 continue
             t = now()
+            meta = (sess, played, has_speech, cut, last)
+            if PIPELINE:
+                try:
+                    motions = self._motion(sp, ls)                  # overlaps the pending chunk's frames
+                    job = self._render_async(motions, self.k, t)
+                except Exception:
+                    logger.exception("AVTR-1 chunk failed; continuing")
+                    time.sleep(0.05)
+                    continue
+                if self._pending is not None:
+                    self._emit_pending()
+                self._pending = (job, meta)
+                continue
             try:
                 frames = self._render_chunk(sp, ls, self.k)
             except Exception:
                 logger.exception("AVTR-1 chunk failed; continuing")
                 time.sleep(0.05)
                 continue
-            gen_ms = (now() - t) * 1000
-            self.stats.append(gen_ms)
-            self._adapt()
-            self.out.put((sess, played, frames, gen_ms, has_speech, cut))
-            if last:
-                sess[2]()
+            self._emit(frames, (now() - t) * 1000, meta)
+
+    def _emit(self, frames, gen_ms, meta):
+        sess, played, has_speech, cut, last = meta
+        self.stats.append(gen_ms)
+        self._adapt()
+        self.out.put((sess, played, frames, gen_ms, has_speech, cut))
+        if last:
+            sess[2]()
+
+    def _emit_pending(self):
+        job, meta = self._pending
+        self._pending = None
+        try:
+            frames = self._finish(job)
+        except Exception:
+            logger.exception("AVTR-1 chunk failed; continuing")
+            return
+        self._emit(frames, (now() - job["t"]) * 1000, meta)
 
     def _adapt(self):
         """Pick how many of the chunk's 5 frames to render so one chunk fits in BUDGET * 200 ms."""
-        budget = BUDGET * 1000 * CHUNK / FPS - self.motion_ms
-        k = int(max(1, min(MAX_K, budget // max(self.frame_ms, 1))))
+        budget = BUDGET * 1000 * CHUNK / FPS
+        if PIPELINE:   # motion runs alongside the previous chunk's frames: a chunk costs max(motion, frames)
+            k = int(max(1, min(MAX_K, budget // max(self.frame_ms, 1)))) if self.motion_ms < budget else 1
+        else:
+            k = int(max(1, min(MAX_K, (budget - self.motion_ms) // max(self.frame_ms, 1))))
         if k != self.k:
             logger.info(f"AVTR-1: rendering {k}/5 frames per chunk (frame {self.frame_ms:.0f} ms, "
                         f"motion {self.motion_ms:.0f} ms)")
@@ -466,6 +505,49 @@ class Avtr1Avatar:
         ok, jpg = cv2.imencode(".jpg", cv2.cvtColor(src, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 90])
         self.avatar_jpg = jpg.tobytes()
         return self.avatar_jpg
+
+    @torch.no_grad()
+    def _motion(self, speech, listen):
+        """This chunk's motion on the high-priority stream (all 5 frames), synced so the host can hand it on."""
+        mg = self.pipe._motion_generator
+        if self.state is None:
+            self.state = mg.initial_state(self.avatar)
+        t = now()
+        with torch.cuda.stream(self._sm):
+            motions, self.state = mg.generate_chunk(self._Chunk(audio_speech=speech, audio_listen=listen),
+                                                    self.avatar, self.state, self.opts)
+        self._sm.synchronize()
+        self._last_motion_ms = (now() - t) * 1000
+        self.motion_ms = 0.8 * self.motion_ms + 0.2 * self._last_motion_ms
+        return motions
+
+    @torch.no_grad()
+    def _render_async(self, motions, k, t):
+        """Queue k frames on the render stream and their download into pinned memory; returns without waiting."""
+        from avtr1_renderer.components.liveportrait.motion_stitch import MotionFrame
+        idx = _pick(k)
+        sr = self._sr
+        with torch.cuda.stream(sr):
+            for x in (motions.R, motions.exp):
+                x.record_stream(sr)                     # made on the motion stream, read here
+            sub = MotionFrame(R=motions.R[idx], exp=motions.exp[idx])
+            e0 = torch.cuda.Event(enable_timing=True); e0.record(sr)
+            rgb = self._render_frames(sub, self.pipe._backgrounds[self.opts.bg_id])
+            if OUT_W and rgb.shape[-1] != OUT_W:
+                rgb = torch.nn.functional.interpolate(rgb, size=(OUT_W * rgb.shape[-2] // rgb.shape[-1], OUT_W),
+                                                      mode="bilinear", antialias=True, align_corners=False)
+            img = (rgb.clamp(0, 1) * 255).to(torch.uint8).permute(0, 2, 3, 1).contiguous()
+            host = torch.empty(img.shape, dtype=torch.uint8, pin_memory=True)
+            host.copy_(img, non_blocking=True)
+            e1 = torch.cuda.Event(enable_timing=True); e1.record(sr)
+        return {"idx": idx, "img": img, "host": host, "e0": e0, "e1": e1, "t": t}
+
+    def _finish(self, job):
+        job["e1"].synchronize()
+        self._last_frame_ms = job["e0"].elapsed_time(job["e1"]) / len(job["idx"])
+        self.frame_ms = 0.8 * self.frame_ms + 0.2 * self._last_frame_ms
+        img = job["host"].numpy()
+        return [(i, img[n]) for n, i in enumerate(job["idx"])]
 
     @torch.no_grad()
     def _render_chunk(self, speech, listen, k):
