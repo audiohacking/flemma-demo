@@ -239,9 +239,13 @@ class Avtr1Avatar:
         # one of our own photo characters starts on its own background (Emma: her grey studio) unless AVTR1_BG is set
         self.bg = ORIGINAL_BG if ph and ph["full"] and "AVTR1_BG" not in os.environ else DEFAULT_BG
         self._load_avatar(self._flatten_preset(self.preset, self.bg))
-        # warm-up: compile every engine at the shapes used live (k = 1..MAX_K rendered frames)
-        for k in range(1, MAX_K + 1):
-            self._render_chunk(np.zeros(self.window, np.float32), np.zeros(self.window, np.float32), k)
+        # warm-up: compile every engine at the shapes used live (k = 1..MAX_K rendered frames). Twice, synced: with
+        # MIOPEN_FIND_MODE=NORMAL the calls around a shape's first use (while MIOpen benchmarks solvers) return
+        # wrong results on gfx1151; afterwards every call is correct. None of these frames is ever shown.
+        for _ in range(2):
+            for k in range(1, MAX_K + 1):
+                self._render_chunk(np.zeros(self.window, np.float32), np.zeros(self.window, np.float32), k)
+                torch.cuda.synchronize()
         # measure steady-state cost (the warm-up above included compilation)
         t1 = now()
         self._render_chunk(np.zeros(self.window, np.float32), np.zeros(self.window, np.float32), 2)
