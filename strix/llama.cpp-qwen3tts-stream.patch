@@ -50,7 +50,7 @@ index adc1c09..43a3a8d 100644
          ggml_tensor * do_sampling(ggml_tensor * logits, ggml_tensor * inp_rand) const;
  
 diff --git a/tools/mtmd/models/qwen3tts-gen.cpp b/tools/mtmd/models/qwen3tts-gen.cpp
-index 8cee944..3fac48b 100644
+index 8cee944..c7fdb0f 100644
 --- a/tools/mtmd/models/qwen3tts-gen.cpp
 +++ b/tools/mtmd/models/qwen3tts-gen.cpp
 @@ -1,11 +1,19 @@
@@ -136,7 +136,50 @@ index 8cee944..3fac48b 100644
  }
  
  // talker hidden size -> predictor hidden size (small_to_mtp_projection)
-@@ -819,7 +852,9 @@ ggml_cgraph * mtmd_graph_qwen3tts_gen::build() {
+@@ -149,9 +182,18 @@ ggml_tensor * mtmd_graph_qwen3tts_gen::code_gen::layer_forward(
+     ggml_tensor * h = ggml_rms_norm(ctx0, cur, hparams.eps);
+     h = ggml_mul(ctx0, h, layer.ln_1_w);
+ 
+-    ggml_tensor * q = ggml_mul_mat(ctx0, layer.q_w, h);
+-    ggml_tensor * k = ggml_mul_mat(ctx0, layer.k_w, h);
+-    ggml_tensor * v = ggml_mul_mat(ctx0, layer.v_w, h);
++    ggml_tensor * q, * k, * v;
++    if (layer.qkv_w) { // merged at load: one mul_mat, then views (q, k, v rows are contiguous in the result)
++        ggml_tensor * qkv = ggml_mul_mat(ctx0, layer.qkv_w, h);
++        const int64_t nq = layer.q_w->ne[1], nk = layer.k_w->ne[1], nv = layer.v_w->ne[1];
++        q = ggml_view_1d(ctx0, qkv, nq, 0);
++        k = ggml_view_1d(ctx0, qkv, nk, nq * ggml_element_size(qkv));
++        v = ggml_view_1d(ctx0, qkv, nv, (nq + nk) * ggml_element_size(qkv));
++    } else {
++        q = ggml_mul_mat(ctx0, layer.q_w, h);
++        k = ggml_mul_mat(ctx0, layer.k_w, h);
++        v = ggml_mul_mat(ctx0, layer.v_w, h);
++    }
+ 
+     q = ggml_reshape_3d(ctx0, q, d_head, n_head, 1);
+     k = ggml_reshape_3d(ctx0, k, d_head, n_head_kv, 1);
+@@ -185,9 +227,17 @@ ggml_tensor * mtmd_graph_qwen3tts_gen::code_gen::layer_forward(
+     ggml_tensor * h2 = ggml_rms_norm(ctx0, cur, hparams.eps);
+     h2 = ggml_mul(ctx0, h2, layer.ln_2_w);
+ 
+-    ggml_tensor * gate = ggml_mul_mat(ctx0, layer.ff_gate_w, h2);
+-    ggml_tensor * up   = ggml_mul_mat(ctx0, layer.ff_up_w, h2);
+-    ggml_tensor * gu   = ggml_swiglu_split(ctx0, gate, up);
++    ggml_tensor * gu;
++    if (layer.ff_gate_up_w) { // merged at load: [gate | up] rows -> swiglu of the two halves
++        ggml_tensor * g_u = ggml_mul_mat(ctx0, layer.ff_gate_up_w, h2);
++        const int64_t nf = layer.ff_gate_w->ne[1];
++        gu = ggml_swiglu_split(ctx0, ggml_view_1d(ctx0, g_u, nf, 0),
++                                     ggml_view_1d(ctx0, g_u, nf, nf * ggml_element_size(g_u)));
++    } else {
++        ggml_tensor * gate = ggml_mul_mat(ctx0, layer.ff_gate_w, h2);
++        ggml_tensor * up   = ggml_mul_mat(ctx0, layer.ff_up_w, h2);
++        gu = ggml_swiglu_split(ctx0, gate, up);
++    }
+     ggml_tensor * down = ggml_mul_mat(ctx0, layer.ff_down_w, gu);
+ 
+     return ggml_add(ctx0, cur, down);
+@@ -819,7 +869,9 @@ ggml_cgraph * mtmd_graph_qwen3tts_gen::build() {
      cb(out_embd, "gen_audio_out", -1);
  
      // ---- MTMD_SUBCTX_GEN_PROCESS_GEN_WAV: 16 RVQ codes -> raw PCM ----
@@ -252,6 +295,104 @@ index 34011ee..e5009cd 100644
      std::vector<float>   audio_pcm;
      std::vector<float> overlay;
      std::vector<float> h_state_buf;
+diff --git a/tools/mtmd/mtmd-model.cpp b/tools/mtmd/mtmd-model.cpp
+index 889efe1..96849d4 100644
+--- a/tools/mtmd/mtmd-model.cpp
++++ b/tools/mtmd/mtmd-model.cpp
+@@ -4516,6 +4516,9 @@ struct mtmd_model_loader {
+                     }
+                 }
+                 LOG_DBG("%s: loaded %zu tensors from %s\n", __func__, tensors_to_load.size(), fname.c_str());
++                if (model.proj_type == PROJECTOR_TYPE_QWEN3TTS_GEN) {
++                    merge_sibling_weights(model, buft);
++                }
+             } else {
+                 LOG_DBG("%s: no_alloc is set, skipping tensor data loading (%zu tensors)\n", __func__, tensors_to_load.size());
+             }
+@@ -4524,6 +4527,62 @@ struct mtmd_model_loader {
+ 
+     }
+ 
++    // Qwen3-TTS code predictor: Q|K|V and gate|up read the same input, so each group becomes one weight matrix
++    // (rows concatenated) and one mul_mat per layer step instead of 3 / 2, with fewer input-quantize kernels too.
++    // Every output row is still computed by the same kernel in the same order: results are bit-identical.
++    // QWEN3TTS_MERGE=0 disables.
++    static void merge_sibling_weights(mtmd_model & model, ggml_backend_buffer_type_t buft) {
++        const char * env = getenv("QWEN3TTS_MERGE");
++        if (env && atoi(env) == 0) {
++            return;
++        }
++        auto same = [](std::initializer_list<ggml_tensor *> ts) {
++            ggml_tensor * a = *ts.begin();
++            for (ggml_tensor * t : ts) {
++                if (!t || t->type != a->type || t->ne[0] != a->ne[0] || t->ne[2] != 1 || t->ne[3] != 1 ||
++                    !ggml_is_contiguous(t)) {
++                    return false;
++                }
++            }
++            return true;
++        };
++        std::vector<std::pair<mtmd_layer *, int>> todo; // 0 = qkv, 1 = gate_up
++        for (auto & l : model.layers) {
++            if (!l.qkv_w && !l.q_b && !l.k_b && !l.v_b && same({l.q_w, l.k_w, l.v_w})) todo.push_back({&l, 0});
++            if (!l.ff_gate_up_w && !l.ff_gate_b && !l.ff_up_b && same({l.ff_gate_w, l.ff_up_w})) todo.push_back({&l, 1});
++        }
++        if (todo.empty()) {
++            return;
++        }
++        ggml_init_params ip = { ggml_tensor_overhead() * (todo.size() + 1), nullptr, true };
++        model.ctx_merged.reset(ggml_init(ip));
++        std::vector<std::vector<ggml_tensor *>> parts;
++        std::vector<ggml_tensor *> outs;
++        for (auto & [l, kind] : todo) {
++            std::vector<ggml_tensor *> p = kind == 0 ? std::vector<ggml_tensor *>{l->q_w, l->k_w, l->v_w}
++                                                     : std::vector<ggml_tensor *>{l->ff_gate_w, l->ff_up_w};
++            int64_t rows = 0;
++            for (auto * t : p) rows += t->ne[1];
++            ggml_tensor * m = ggml_new_tensor_2d(model.ctx_merged.get(), p[0]->type, p[0]->ne[0], rows);
++            parts.push_back(p);
++            outs.push_back(m);
++        }
++        model.buf_merged.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_merged.get(), buft));
++        ggml_backend_buffer_set_usage(model.buf_merged.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        std::vector<uint8_t> tmp;
++        for (size_t i = 0; i < todo.size(); i++) {
++            size_t off = 0;
++            for (auto * t : parts[i]) {
++                tmp.resize(ggml_nbytes(t));
++                ggml_backend_tensor_get(t, tmp.data(), 0, tmp.size());
++                ggml_backend_tensor_set(outs[i], tmp.data(), off, tmp.size());
++                off += tmp.size();
++            }
++            if (todo[i].second == 0) todo[i].first->qkv_w = outs[i]; else todo[i].first->ff_gate_up_w = outs[i];
++        }
++        LOG_INF("%s: merged %zu sibling weight groups (q|k|v, gate|up)\n", __func__, todo.size());
++    }
++
+     void get_bool(const std::string & key, bool & output, bool required = true) const {
+         const int i = gguf_find_key(ctx_gguf.get(), key.c_str());
+         if (i < 0) {
+diff --git a/tools/mtmd/mtmd-model.h b/tools/mtmd/mtmd-model.h
+index 9c6bd37..4f6d23a 100644
+--- a/tools/mtmd/mtmd-model.h
++++ b/tools/mtmd/mtmd-model.h
+@@ -364,6 +364,7 @@ struct mtmd_layer {
+     ggml_tensor * ff_up_w = nullptr;
+     ggml_tensor * ff_up_b = nullptr;
+     ggml_tensor * ff_gate_w = nullptr;
++    ggml_tensor * ff_gate_up_w = nullptr; // [gate | up] rows, built at load (qwen3tts code predictor)
+     ggml_tensor * ff_gate_b = nullptr;
+     ggml_tensor * ff_down_w = nullptr;
+     ggml_tensor * ff_down_b = nullptr;
+@@ -1181,6 +1182,8 @@ struct mtmd_model {
+     // weights
+     ggml_context_ptr        ctx_data;
+     ggml_backend_buffer_ptr buf;
++    ggml_context_ptr        ctx_merged; // weights concatenated at load time (see merge_sibling_weights)
++    ggml_backend_buffer_ptr buf_merged;
+     std::map<ggml_backend_dev_t, size_t> mem_weights;
+ 
+     // embeddings
 diff --git a/tools/mtmd/mtmd-subcontext.cpp b/tools/mtmd/mtmd-subcontext.cpp
 index 42e6265..0aba61d 100644
 --- a/tools/mtmd/mtmd-subcontext.cpp
