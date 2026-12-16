@@ -937,6 +937,27 @@ class GpuServers:
 
 
 GPU = GpuServers()
+# after this long without a call FLEMMA unloads entirely: this process exits with SLEEP_CODE and run_agent.sh stops
+# everything else, leaving only a tiny standby page (no GPU) that wakes it. 0 = never.
+UNLOAD_S = float(os.environ.get("AGENT_UNLOAD_S", "3600"))
+SLEEP_CODE = 75
+
+
+@app.on_event("startup")
+async def _sleep_watchdog():
+    async def watch():
+        idle_since = now()
+        while UNLOAD_S > 0:
+            await asyncio.sleep(min(30.0, UNLOAD_S / 4))
+            if AVATAR.session is not None or GPU.users > 0 or not AVATAR.ready.is_set():   # count from ready
+                idle_since = now()
+            elif now() - idle_since > UNLOAD_S:
+                print(f"FLEMMA: no call for {UNLOAD_S / 60:.0f} min, unloading everything", flush=True)
+                if GPU.running():
+                    os.killpg(GPU.proc.pid, signal.SIGTERM)
+                    await asyncio.to_thread(GPU.proc.wait)
+                os._exit(SLEEP_CODE)
+    asyncio.ensure_future(watch())
 
 
 @app.get("/")

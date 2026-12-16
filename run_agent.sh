@@ -26,25 +26,6 @@ mkdir -p logs
 export GPU_MAX_HW_QUEUES=${GPU_MAX_HW_QUEUES:-1}
 if [[ -n "$AGENT_MMPROJ" && -f "$AGENT_MMPROJ" ]]; then export AGENT_VISION_DIRECT=1
 else export AGENT_VISION_DIRECT=0; fi
-# web search: local SearXNG meta-search (many engines, no keys/accounts/cookies), localhost only. AGENT_SEARCH=0 disables.
-if [[ ${AGENT_SEARCH:-1} == 1 ]] && command -v podman >/dev/null; then
-  podman unshare rm -rf logs/searxng; mkdir -p logs/searxng; cp searxng/settings.yml logs/searxng/   # container chowns its copy
-  podman run -d --replace --name agent-searxng -e SEARXNG_SECRET="$(openssl rand -hex 24)" -p 127.0.0.1:8094:8080 -v "$PWD/logs/searxng:/etc/searxng:Z" \
-    docker.io/searxng/searxng:latest > logs/searxng.log 2>&1 && export AGENT_SEARCH_URL=http://127.0.0.1:8094 \
-    || export AGENT_SEARCH_URL=
-else export AGENT_SEARCH_URL=; fi
-pids=()
-cleanup() { for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done; }
-trap cleanup EXIT INT TERM
-
-# the model servers (LLM, Whisper, Qwen3-TTS) run only during calls: agent_app.py starts gpu_servers.sh when a call
-# begins and stops it ~30 s after the last one ends, so the GPU is idle with nobody in a call.
-# AGENT_GPU_ON_DEMAND=0 keeps them running all the time instead (no ~3 s wait when a call starts).
-export ROCM_ROOT AGENT_LLM AGENT_MMPROJ VISION_LLM VISION_MMPROJ WHISPER_MODEL
-if [[ ${AGENT_GPU_ON_DEMAND:-1} == 0 ]]; then ./gpu_servers.sh & pids+=($!); fi
-python tts_server.py > logs/tts-server.log 2>&1 &
-pids+=($!)
-
 if [[ -z "${FLEMMA_SSL_CERT:-}" ]]; then
     tls=.cache/tls; mkdir -p "$tls"
     san="DNS:localhost,DNS:$(hostname),IP:127.0.0.1"
@@ -56,8 +37,41 @@ if [[ -z "${FLEMMA_SSL_CERT:-}" ]]; then
     fi
     export FLEMMA_SSL_CERT=$tls/cert.pem FLEMMA_SSL_KEY=$tls/key.pem
 fi
-for i in $(seq 180); do curl -sf http://127.0.0.1:8092/health >/dev/null && break; sleep 1; done
-for ip in $(hostname -I); do [[ $ip == *:* ]] || echo "FLEMMA: https://$ip:$FLEMMA_PORT  (LLM: $LOCAL_LLM_NAME)"; done
-python agent_app.py &
-pids+=($!)
-wait -n "${pids[@]}"   # if any service dies, stop them all
+export ROCM_ROOT AGENT_LLM AGENT_MMPROJ VISION_LLM VISION_MMPROJ WHISPER_MODEL
+SLEEP_CODE=75   # agent_app.py exits with this after AGENT_UNLOAD_S (default 1 h) without a call
+
+pids=()
+cleanup() {
+  for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done
+  wait 2>/dev/null || true; pids=()
+  [[ ${AGENT_SEARCH_URL:-} ]] && podman stop -t 5 agent-searxng >/dev/null 2>&1 || true
+}
+trap 'cleanup; exit 0' INT TERM
+
+while true; do
+  # web search: local SearXNG meta-search (many engines, no keys/accounts/cookies), localhost only. AGENT_SEARCH=0 disables.
+  if [[ ${AGENT_SEARCH:-1} == 1 ]] && command -v podman >/dev/null; then
+    podman unshare rm -rf logs/searxng; mkdir -p logs/searxng; cp searxng/settings.yml logs/searxng/   # container chowns its copy
+    podman run -d --replace --name agent-searxng -e SEARXNG_SECRET="$(openssl rand -hex 24)" -p 127.0.0.1:8094:8080 -v "$PWD/logs/searxng:/etc/searxng:Z" \
+      docker.io/searxng/searxng:latest > logs/searxng.log 2>&1 && export AGENT_SEARCH_URL=http://127.0.0.1:8094 \
+      || export AGENT_SEARCH_URL=
+  else export AGENT_SEARCH_URL=; fi
+
+  # the model servers (LLM, Whisper, Qwen3-TTS) run only during calls: agent_app.py starts gpu_servers.sh when a call
+  # begins and stops it ~30 s after the last one ends, so the GPU is idle with nobody in a call.
+  # AGENT_GPU_ON_DEMAND=0 keeps them running all the time instead (no ~3 s wait when a call starts).
+  if [[ ${AGENT_GPU_ON_DEMAND:-1} == 0 ]]; then ./gpu_servers.sh & pids+=($!); fi
+  python tts_server.py > logs/tts-server.log 2>&1 &
+  pids+=($!)
+  for i in $(seq 180); do curl -sf http://127.0.0.1:8092/health >/dev/null && break; sleep 1; done
+  for ip in $(hostname -I); do [[ $ip == *:* ]] || echo "FLEMMA: https://$ip:$FLEMMA_PORT  (LLM: $LOCAL_LLM_NAME)"; done
+  python agent_app.py &
+  app=$!; pids+=($app)
+  rc=0; wait -n -p done "${pids[@]}" || rc=$?   # if any service dies, stop them all
+  [[ ${done:-} == "$app" ]] || rc=1
+  cleanup
+  [[ $rc == "$SLEEP_CODE" ]] || exit 1
+  # asleep: nothing of FLEMMA is loaded; a tiny standby page (no GPU) wakes everything when someone opens it
+  echo "FLEMMA: asleep (no call for ${AGENT_UNLOAD_S:-3600} s): nothing loaded; open the page to wake it"
+  python agent/standby.py || exit 1
+done
