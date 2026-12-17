@@ -29,6 +29,17 @@ Meet **Flemma**: an Emma clone that talks, listens, sees and answers with her lo
 ./run_agent.sh       # https://<lan-ip>:7860  (self-signed cert: accept it once; mic + camera need HTTPS)
 ```
 
+### Start, stop, idle
+
+* **Start:** `./run_agent.sh` from the repo root (keep it running in a terminal, `tmux`, or
+  `nohup ./run_agent.sh > logs/agent_run.log 2>&1 &`). The avatar warms up for about 2 minutes, then the page is ready.
+* **Stop:** Ctrl+C (or `kill` the `run_agent.sh` pid). It stops every server it started, including the SearXNG container.
+* **No call = no GPU work:** the LLM, Whisper and Qwen3-TTS servers start when a call begins (about 3 s) and stop
+  30 s after it ends (`AGENT_GPU_IDLE_S`; `AGENT_GPU_ON_DEMAND=0` keeps them always on). A call nobody speaks in
+  ends after 3 minutes (`AGENT_IDLE_END_S`).
+* **Sleep after an hour:** with no call for `AGENT_UNLOAD_S` seconds (default 3600, `0` = never) everything unloads
+  and only a tiny standby page stays on port 7860. Opening the page wakes FLEMMA; tabs left open don't.
+
 ### Characters
 
 Defaults: Cloned **Emma**. Pick a different preset or add your own characters/voices in seconds.
